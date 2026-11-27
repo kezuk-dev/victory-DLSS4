@@ -1,27 +1,34 @@
-﻿# VIctory-Fusion : lance le jeu avec les réglages de ce PC (Ryzen 7 5700X3D, RTX 4060 Ti 8 Go, 32 Go de RAM,
-# écran 1920x1080). Jouer.cmd l'appelle. Dans l'ordre :
+﻿# victory-7600 : lance le jeu avec les réglages d'un PC Intel Core i5-13600KF, Radeon RX 7600 8 Go, 32 Go de
+# DDR4, écran 1920x1080 (pc-settings.txt). Jouer.cmd l'appelle. Dans l'ordre :
 #   1. trouve le jeu (game_dir de victory.toml)
 #   2. sauvegarde les parties (%LOCALAPPDATA%\victory\data\7952987A), copie vérifiée fichier par fichier
-#   3. propose une fois de récupérer les fichiers DLSS de NVIDIA (environ 70 Mo, depuis le GitHub de NVIDIA)
+#   3. compile la couche la première fois (Rust et les outils MSVC, README) si target\release\victory.exe manque
 #   4. traduit les shaders du jeu à l'avance après chaque nouvelle compilation, et fait les pipelines que les
 #      parties d'avant ont utilisées (moins de saccades)
 #   5. lance scripts\play-foxhound.ps1 avec le mode choisi ; pc-settings.txt ajoute les réglages de ce PC
 #
-# Modes (mesurés sur ce PC le 2026-11-27, dans le monde ; images affichées par seconde) :
-#         1 Series S, DLSS Qualité + génération d'images 2x       42 (au moins 38 à l'arrêt, 36 au 5e centile en marche)
-#         2 Series S, DLSS Performance + génération d'images 2x   44 (au moins 42 à l'arrêt, 36 au 5e centile en marche)
-#         3 Series S, DLSS Performance, sans génération            23, la latence la plus faible
-#         4 Series X en 1920x1080 natif, DLSS Performance + génération d'images 2x (non mesuré ainsi)
+# Sans DLSS ni génération d'images NVIDIA : l'agrandissement est celui du jeu (son FidelityFX FSR). Modes (non
+# mesurés sur une RX 7600 ; du plus rapide au plus détaillé, à peu près) :
+#         1 Series S : scène 1280x720, agrandie par le jeu en 1920x1080
+#         2 Series X en 1920x1080, FSR du jeu en Qualité (scène 1280x720) : objets et effets du Series X
+#         3 Series X en 1920x1080, FSR du jeu en Performance (scène 960x540)
+#         4 Series X en 1920x1080 natif, sans agrandissement
+# Le cache de la couche est à part (%LOCALAPPDATA%\victory-7600\cache) ; les parties restent où elles sont.
 param(
-    [ValidateSet('1', '2', '3', '4', '5')][string]$Mode = '1',
+    [ValidateSet('1', '2', '3', '4')][string]$Mode = '1',
     [switch]$Check,
     [switch]$Shaders,
+    # Toutes les pipelines connues refaites dans le cache du pilote : après une mise à jour du pilote AMD ou un
+    # cache de shaders réinitialisé dans Adrenalin.
+    [switch]$Pipelines,
     [switch]$NoBackup
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $victory = Join-Path $repo 'target\release\victory.exe'
-$sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
+# Le cache de cette copie, à part de celui de VIctory-Fusion (play-foxhound.ps1 fait de même).
+if (-not $env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'victory-7600\cache' }
+$own = Split-Path $env:VICTORY_CACHE_DIR -Parent
 
 function Get-GameDir {
     $toml = Join-Path $repo 'victory.toml'
@@ -38,47 +45,60 @@ function Get-GameDir {
 $gameDir = Get-GameDir
 $gameExe = if ($gameDir) { Join-Path $gameDir 'game_scarlett_master.exe' } else { $null }
 if (-not $gameExe -or -not (Test-Path -LiteralPath $gameExe)) {
-    Write-Host "Jeu introuvable. Indique le dossier qui contient game_scarlett_master.exe dans victory.toml :"
+    Write-Host "Jeu introuvable. Indique le dossier qui contient game_scarlett_master.exe dans victory.toml"
+    Write-Host "(dans le dossier de victory-7600 ; victory.example.toml en est un modèle) :"
     Write-Host "  [paths]"
     Write-Host "  game_dir = 'C:\chemin\vers\le\jeu'"
     exit 1
 }
 
 switch ($Mode) {
-    '1' { $opts = @{ SeriesS = $true; Dlss = 'quality'; FrameGen = $true }; $what = 'Series S, DLSS Qualité + génération d''images 2x (net et fluide)' }
-    '2' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true }; $what = 'Series S, DLSS Performance + génération d''images 2x (le plus de marge)' }
-    # Sans génération d'images, la carte a de la marge et le thread de soumission limite : le tas de constantes
-    # lu en place et les fenêtres dans la Resizable BAR le soulagent (19,6 -> 23,2 fps mesurés).
-    '3' { $opts = @{ SeriesS = $true; Dlss = 'performance'; NoFrameGenReady = $true; Base = @{ VICTORY_PORT_CONSTANTS = '1'; VICTORY_WINDOWS_BAR_MB = '512' } }; $what = 'Series S, DLSS Performance, sans génération d''images (le plus réactif)' }
-    '4' { $opts = @{ Res = '1080'; Dlss = 'performance'; FrameGen = $true }; $what = 'Series X en 1920x1080 natif, DLSS Performance + génération d''images 2x (plus détaillé)' }
-    '5' { $opts = @{ Res = '1080'; Dlss = 'quality'; FrameGen = $true }; $what = 'Series X en 1920x1080 natif, DLSS Qualité + génération d''images 2x' }
+    '1' { $opts = @{ SeriesS = $true }; $what = 'Series S, scène 1280x720 agrandie par le jeu en 1920x1080 (le plus rapide)' }
+    '2' { $opts = @{ Res = '1080'; Fsr = 'quality' }; $what = 'Series X en 1920x1080, FSR du jeu en Qualité (scène 1280x720)' }
+    '3' { $opts = @{ Res = '1080'; Fsr = 'performance' }; $what = 'Series X en 1920x1080, FSR du jeu en Performance (scène 960x540)' }
+    '4' { $opts = @{ Res = '1080' }; $what = 'Series X en 1920x1080 natif, sans agrandissement (le plus net, le plus lent)' }
 }
 
-# L'état du PC pour la génération d'images et la mémoire.
-$hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
-$hagsOff = ($hags -eq 1) -or ($null -eq $hags -and [Environment]::OSVersion.Version.Build -lt 22000)
+# Le cache de shaders du pilote : les pipelines faites pour victory.exe, dans un dossier de
+# %LOCALAPPDATA%\D3DSCache propre à l'exécutable, s'il y range les siennes (celui que la couche vient d'ouvrir,
+# noté dans driver-cache.txt). Vidé (pilote mis à jour, cache réinitialisé dans Adrenalin), il est à refaire.
+$cacheNote = Join-Path $own 'driver-cache.txt'
+function Get-DriverCache {
+    if (-not (Test-Path $cacheNote)) { return $null }
+    $dir = Join-Path $env:LOCALAPPDATA ('D3DSCache\' + (Get-Content $cacheNote -TotalCount 1))
+    Get-ChildItem $dir -Filter '*_VEN_1002*.dxcache' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+function Write-DriverCacheHint {
+    Write-Host 'cache    : le cache de shaders du pilote est presque vide : option W de Jouer.cmd, sinon l''entrée'
+    Write-Host '           dans le monde saccade le temps que le pilote refasse les pipelines. Dans AMD Software'
+    Write-Host '           (Adrenalin) > Jeux > Graphiques : Cache de shaders activé, et ne pas le réinitialiser.'
+}
+
+# L'état du PC pour la mémoire et la carte.
 $os = Get-CimInstance Win32_OperatingSystem
 $commitGB = [math]::Round($os.TotalVirtualMemorySize / 1MB, 1)
 $ramGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
+$gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', '
 
 if ($Check) {
     Write-Host "dépôt    : $repo"
     Write-Host "jeu      : $gameExe"
     Write-Host "mode     : $Mode ($what)"
+    Write-Host "carte    : $gpu"
     Write-Host "compilé  : $(if (Test-Path $victory) { (Get-Item $victory).LastWriteTime } else { 'non (compilé au premier lancement)' })"
-    Write-Host "DLSS     : $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'présent' } else { 'absent (proposé au lancement)' })"
-    Write-Host "HAGS     : $(if ($hagsOff) { 'désactivé : la génération d''images ne marchera pas' } else { 'activé' })"
     Write-Host "mémoire  : $ramGB Go de RAM, $commitGB Go de mémoire validable (RAM + fichier d'échange)"
-    # Le cache de shaders du pilote NVIDIA, plafonné par application : un fichier plein n'en garde plus.
-    $full = @(Get-ChildItem "$env:LOCALAPPDATA\NVIDIA\DXCache" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 2GB })
-    if ($full.Count) {
-        Write-Host "cache    : un fichier du cache de shaders NVIDIA est à 2 Go ($($full[0].Name)) : s'il est celui de la"
-        Write-Host '           couche, des pipelines se recompilent à chaque partie. Panneau de configuration NVIDIA >'
-        Write-Host '           Gérer les paramètres 3D > Taille du cache de shaders : Illimitée.'
+    Write-Host "cache    : $env:VICTORY_CACHE_DIR (celui de la couche)"
+    $cache = Get-DriverCache
+    if ($cache) {
+        Write-Host ('pilote   : {0:N1} Go de pipelines dans son cache ({1})' -f ($cache.Length / 1GB), $cache.Directory.Name)
+        if ($cache.Length -lt 256MB) { Write-DriverCacheHint }
     }
     exit 0
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'Le jeu tourne déjà. Ferme-le d''abord.'; exit 1 }
+if ($gpu -and $gpu -notmatch 'Radeon|AMD') {
+    Write-Host "Carte : $gpu. Cette copie est réglée pour une Radeon RX 7600 (VIctory-Fusion l'est pour une carte NVIDIA)."
+}
 
 # 2. Sauvegarde des parties, vérifiée fichier par fichier ; les 5 plus récentes sont gardées.
 if (-not $NoBackup) {
@@ -101,23 +121,6 @@ if (-not $NoBackup) {
     }
 }
 
-# 3. Les fichiers DLSS et génération d'images de NVIDIA : demandés une fois.
-if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
-    Write-Host ''
-    Write-Host 'Les fichiers DLSS et génération d''images de NVIDIA ne sont pas là (environ 70 Mo,'
-    Write-Host 'téléchargés depuis github.com/NVIDIA-RTX/Streamline, sous la licence de NVIDIA).'
-    $answer = Read-Host 'Les télécharger maintenant ? (O/N)'
-    if ($answer -match '^[oOyY]') {
-        try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
-        catch { Write-Host "Échec ($($_.Exception.Message)) : le jeu tourne sans DLSS ni génération d'images." }
-    } else {
-        Write-Host 'Sans eux, le jeu utilise sa propre mise à l''échelle, sans génération d''images.'
-    }
-}
-if ($opts.FrameGen -and $hagsOff) {
-    Write-Host 'La planification GPU à accélération matérielle est désactivée : la génération d''images ne'
-    Write-Host 'marchera pas (Paramètres > Système > Écran > Graphiques > Paramètres par défaut).'
-}
 if ($commitGB -lt 48) {
     Write-Host ''
     Write-Host "Mémoire validable : $commitGB Go (RAM + fichier d'échange). Le jeu peut en demander plus de 30 :"
@@ -125,8 +128,13 @@ if ($commitGB -lt 48) {
     Write-Host "(Paramètres > Système > Informations système > Paramètres avancés > Performances > Avancé)."
 }
 
-# La compilation, la première fois (ou si target\release\victory.exe a été effacé).
+# 3. La compilation, la première fois (ou si target\release\victory.exe a été effacé).
 if (-not (Test-Path $victory)) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-Host "Pas de $victory, et pas de cargo pour le compiler : installer Rust et les outils MSVC (README),"
+        Write-Host 'ou copier target\release\victory.exe depuis le PC qui l''a compilé.'
+        exit 1
+    }
     Write-Host 'Première fois : compilation de la couche (quelques minutes) ...'
     Push-Location $repo
     try { cargo build --release --locked -p victory } finally { Pop-Location }
@@ -134,26 +142,36 @@ if (-not (Test-Path $victory)) {
 }
 
 # 4. Les shaders du jeu traduits à l'avance, une fois par compilation (sinon des objets manquent et l'image
-# saccade le temps que chacun soit traduit en jouant).
-$mark = Join-Path $env:LOCALAPPDATA 'victory\fusion-shaders.txt'
+# saccade le temps que chacun soit traduit en jouant). La couche demande à la carte la largeur de ses vagues :
+# 64 sur une Radeon RDNA 3, comme sur la console.
+New-Item -ItemType Directory -Force $own | Out-Null
+$mark = Join-Path $own 'shaders-done.txt'
 $stamp = [string](Get-Item $victory).LastWriteTimeUtc.Ticks
 $done = if (Test-Path $mark) { (Get-Content $mark -TotalCount 1) } else { '' }
 if ($Shaders -or $done -ne $stamp) {
     Write-Host 'Traduction des shaders du jeu à l''avance (quelques minutes, une fois par compilation) ...'
-    $env:VICTORY_HOST_WAVE = '32'   # NVIDIA : vagues de 32
     Push-Location $repo
     try { & $victory shaders; if ($LASTEXITCODE -eq 0) { Set-Content -Path $mark -Value $stamp -Encoding ASCII } }
-    finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE -ErrorAction SilentlyContinue }
+    finally { Pop-Location }
 }
 # Les pipelines que les parties d'avant ont dessinées et que le pilote n'a pas encore faites (environ une
-# seconde quand il n'y en a pas ; quelques minutes après une mise à jour du pilote ou de la couche).
-Write-Host 'Pipelines des parties précédentes ...'
-$env:VICTORY_HOST_WAVE = '32'
+# seconde quand il n'y en a pas). Avec -Pipelines : toutes les pipelines connues, refaites (`warm --again`).
+Write-Host $(if ($Pipelines) { 'Toutes les pipelines connues, dans le cache du pilote (plusieurs minutes) ...' } else { 'Pipelines des parties précédentes ...' })
 $env:VICTORY_LOG = 'warn'
+$warmed = Get-Date
 Push-Location $repo
-try { & $victory warm --used 2>$null | Select-Object -Last 1 }
-finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE, Env:VICTORY_LOG -ErrorAction SilentlyContinue }
-if ($Shaders) { exit 0 }
+try {
+    if ($Pipelines) { & $victory warm --again 2>$null | Select-Object -Last 1 }
+    else { & $victory warm --used 2>$null | Select-Object -Last 1 }
+}
+finally { Pop-Location; Remove-Item Env:VICTORY_LOG -ErrorAction SilentlyContinue }
+# Le dossier du cache que le pilote vient d'ouvrir pour la couche, s'il y en a un.
+$opened = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'D3DSCache') -Recurse -Filter '*_VEN_1002*.dxcache-shm' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $warmed.AddSeconds(-2) } | Sort-Object LastWriteTime | Select-Object -Last 1
+if ($opened) { Set-Content -Path $cacheNote -Value $opened.Directory.Name -Encoding ASCII }
+$cache = Get-DriverCache
+if (-not $Pipelines -and $cache -and $cache.Length -lt 256MB) { Write-DriverCacheHint }
+if ($Shaders -or $Pipelines) { exit 0 }
 
 # 5. Lancement.
 Write-Host ''

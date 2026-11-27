@@ -1,7 +1,7 @@
 @echo off
-rem VIctory-Fusion: double-clic pour jouer, avec les reglages de ce PC. ASCII seulement.
+rem victory-7600: double-clic pour jouer (i5-13600KF, Radeon RX 7600 8 Go). ASCII seulement.
 rem   Jouer.cmd          menu
-rem   Jouer.cmd 1..5     lance ce mode directement
+rem   Jouer.cmd 1..4     lance ce mode directement
 rem   Jouer.cmd check    montre ce qui est pret
 setlocal
 set "PS1=%~dp0scripts\play-fusion.ps1"
@@ -20,27 +20,28 @@ if not "%PICK%"=="" goto :run
 
 :menu
 echo ==================================================================
-echo   GTA VI - VIctory-Fusion (RTX 4060 Ti 8 Go, Ryzen 7 5700X3D)
+echo   GTA VI - victory-7600 (Radeon RX 7600 8 Go, Core i5-13600KF)
 echo ==================================================================
-echo   1. Series S + DLSS Qualite + generation d'images 2x      ~42 im/s  [recommande]
-echo   2. Series S + DLSS Performance + generation d'images 2x  ~44 im/s, plus de marge
-echo   3. Series S + DLSS Performance, sans generation          ~23 fps, plus reactif
-echo   4. Series X 1920x1080 natif + DLSS Perf. + generation 2x  plus detaille
-echo   5. Series X 1920x1080 natif + DLSS Qualite + generation 2x
+echo   1. Series S, 720p agrandi par le jeu en 1080p          [recommande, le plus rapide]
+echo   2. Series X 1920x1080, FSR du jeu Qualite (720p)       plus detaille
+echo   3. Series X 1920x1080, FSR du jeu Performance (540p)   plus de marge, plus doux
+echo   4. Series X 1920x1080 natif, sans agrandissement       le plus net, le plus lent
 echo.
-echo   W. Refaire shaders et pipelines (apres une mise a jour du pilote)
+echo   Generation d'images : AMD Fluid Motion Frames dans AMD Software (LISEZMOI-7600.md)
+echo.
+echo   W. Refaire shaders et pipelines (apres une mise a jour du pilote AMD)
 echo   R. Effacer les reglages enregistres par le menu F1
 echo   C. Verifier ce qui est pret
 echo   Q. Quitter
 echo.
-choice /c 12345WRCQ /n /m "Choix (1-5, W, R, C ou Q) : "
-if errorlevel 9 goto :end
-if errorlevel 8 (
+choice /c 1234WRCQ /n /m "Choix (1-4, W, R, C ou Q) : "
+if errorlevel 8 goto :end
+if errorlevel 7 (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
   echo.
   goto :menu
 )
-if errorlevel 7 (
+if errorlevel 6 (
   if exist "%~dp0victory-settings.txt" (
     del "%~dp0victory-settings.txt"
     echo Reglages du menu F1 effaces.
@@ -50,12 +51,12 @@ if errorlevel 7 (
   echo.
   goto :menu
 )
-if errorlevel 6 (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Shaders -NoBackup
+if errorlevel 5 (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Shaders -Pipelines -NoBackup
   echo.
   goto :menu
 )
-if errorlevel 5 (set "PICK=5") else if errorlevel 4 (set "PICK=4") else if errorlevel 3 (set "PICK=3") else if errorlevel 2 (set "PICK=2") else (set "PICK=1")
+if errorlevel 4 (set "PICK=4") else if errorlevel 3 (set "PICK=3") else if errorlevel 2 (set "PICK=2") else (set "PICK=1")
 
 :run
 echo.

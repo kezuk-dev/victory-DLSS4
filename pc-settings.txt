@@ -1,67 +1,55 @@
-# Réglages propres à ce PC (Ryzen 7 5700X3D 8 cœurs / 16 threads, RTX 4060 Ti 8 Go,
-# 32 Go de RAM, écran 1920x1080 à 260 Hz, clavier AZERTY).
-# scripts\play-foxhound.ps1 les applique à chaque lancement, par-dessus ses réglages
-# et sous ce que le menu F1 a enregistré (victory-settings.txt) : le menu F1 peut
-# donc toujours les changer. Une valeur vide désactive un réglage.
+# victory-7600 : réglages pour un PC Intel Core i5-13600KF (6 cœurs P avec hyperthreading + 8 cœurs E,
+# 20 threads), Radeon RX 7600 8 Go, 32 Go de DDR4, écran 1920x1080. Repris de VIctory-Fusion (réglé et
+# mesuré sur un Ryzen 7 5700X3D et une RTX 4060 Ti 8 Go), sans ce qui ne sert qu'aux cartes NVIDIA
+# (DLSS, génération d'images, Present sur un thread à part).
+# scripts\play-foxhound.ps1 les applique à chaque lancement, par-dessus ses réglages et sous ce que le
+# menu F1 a enregistré (victory-settings.txt) : le menu F1 peut donc toujours les changer. Une valeur
+# vide désactive un réglage.
+# Rien de ce fichier n'a été mesuré sur ce PC-là : LISEZMOI-7600.md dit comment le faire.
 
-# Plein écran sans bordure dès le départ (F11 ou Alt+Entrée : fenêtre).
+# Plein écran sans bordure dès le départ (F11 ou Alt+Entrée : fenêtre). La génération d'images du
+# pilote AMD (AFMF) marche aussi en plein écran sans bordure.
 VICTORY_FULLSCREEN=1
-# La souris est capturée dans la fenêtre et tourne la caméra (relâchée si la
-# fenêtre perd le focus).
+# La souris est capturée dans la fenêtre et tourne la caméra (relâchée si la fenêtre perd le focus).
 VICTORY_MOUSE_CAPTURE=1
-# Disposition de clavier anglaise (en-US) pour la fenêtre du jeu uniquement : sur
-# un clavier AZERTY, les touches de déplacement W/A/S/D tombent alors sous Z/Q/S/D.
+# Disposition de clavier anglaise (en-US) pour la fenêtre du jeu uniquement : sur un clavier AZERTY,
+# les touches W/A/S/D tombent sous Z/Q/S/D ; sur un QWERTY, rien ne change.
 VICTORY_IME_ENGLISH=1
-# Touches style GTA V PC sur la manette virtuelle du clavier (repris de
-# Belobug/VIctory-Belobug-AMD #295) : Maj sprint, Espace saut, F véhicule, R
-# recharger, Tab roue des armes, Ctrl s'accroupir, E interagir, clic gauche tirer,
-# clic droit viser. Menu F1 : GTA PC KEYS.
+# Touches style GTA V PC sur la manette virtuelle du clavier : Maj sprint, Espace saut, F véhicule,
+# R recharger, Tab roue des armes, Ctrl s'accroupir, E interagir, clic gauche tirer, clic droit viser.
 VICTORY_KBM_GTA=1
 
-# Processeur 16 threads : pools de travail mesurés par AnyXboxX sur un 8 cœurs / 16
-# threads (RTX 4070 SUPER, scènes lourdes +22 à 29 %) et l'ordre des textures
-# placées de Vice-Tay, comme scripts\play-gta6-framegen.ps1 les règle.
+# Processeur hybride. La couche garde d'elle-même sur les cœurs P le thread qui prépare le travail de
+# la carte (la limite), ses aides et les threads qui rapatrient ce que la carte a écrit
+# (VICTORY_FAST_CORES=2, par défaut ; sans cela, un autre fork a trouvé ce thread sur un cœur E dans
+# 6 % des relevés), sort le processus du mode efficacité de Windows et le lance au-dessus de la
+# priorité normale. Les 12 threads qui traduisent les listes de commandes peuvent tourner sur les
+# cœurs E. Pools mesurés par AnyXboxX sur un 8 cœurs / 16 threads (scènes lourdes +22 à 29 %), et
+# sans perte sur le 5700X3D ; les 20 threads du 13600KF en ont au moins autant.
 VICTORY_THIN_THREADS=12
 VICTORY_UNDER_THREADS=8
 VICTORY_LAND_THREADS=6
 VICTORY_PLACED_ORDER=1
 
-# Mesuré sur ce PC le 2026-11-27 (Series S, dans le monde, une ligne par seconde ;
-# scripts\bench-fusion.ps1, résultats dans %LOCALAPPDATA%\victory\bench.txt).
-#
-# - La réserve de mémoire pour les cibles de rendu, prévue pour le Series X en 4K (3072 Mo),
-#   n'était jamais rendue en 1080p : 1,9 Go bloqués pendant toute la partie, les textures
-#   en attente. À 1536 Mo, elle est rendue 20 s après que les cibles ne grossissent plus :
-#   0 Mo réservé, les textures chargées, sans perte de fps.
-#   (En Series X 4K, choisi dans le menu F1, remettre une ligne vide ou 3072.)
+# Sans génération d'images, la carte a de la marge et le thread de soumission limite : le tas de
+# constantes du jeu (174 Mo) lu en place par la carte, et des fenêtres de mémoire dans la Resizable
+# BAR (Smart Access Memory chez AMD : Re-Size BAR et Above 4G Decoding dans le BIOS), le soulagent.
+# Mesuré sur la RTX 4060 Ti, qui est aussi en PCIe 4.0 x8 comme la RX 7600 : 19,6 -> 23,2 images par
+# seconde. Sans Resizable BAR, les fenêtres restent dans la mémoire du PC (rien ne casse).
+VICTORY_PORT_CONSTANTS=1
+VICTORY_WINDOWS_BAR_MB=512
+
+# Mémoire de la carte (8 Go, comme la RTX 4060 Ti) : la réserve pour les cibles de rendu, prévue pour
+# le Series X en 4K (3072 Mo), n'était jamais rendue en 1080p ; à 1536 Mo, 1,9 Go reviennent aux
+# textures. (En Series X 4K, choisi dans le menu F1, remettre une ligne vide ou 3072.)
 VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536
-# - Avec la génération d'images, le Present de NVIDIA attend environ une demi-image pour
-#   intercaler l'image générée. Sur le thread qui prépare tout le travail de la carte (la
-#   limite), il le bloquait : 14 images calculées, 28 affichées. Sur un thread à part, avec
-#   la profondeur et les vecteurs de mouvement copiés à part (VIctory-Fusion), en DLSS
-#   Qualité : 20 calculées, 42 affichées, jamais moins de 38 à l'arrêt ; en marche, 36 au
-#   5e centile. Sans génération d'images, il ne fait rien.
-VICTORY_PRESENT_THREAD=1
-# - L'image (mesuré : aucune perte de fps, ni à l'arrêt ni en marche) :
-#   le modèle transformer de DLSS 4 (préréglage K) au lieu du modèle par défaut : plus net, moins
-#   de traînées derrière ce qui bouge (menu F1 : DLSS MODEL) ;
-VICTORY_DLSS_PRESET=k
-#   un filtrage anisotrope 16x pour les textures filtrées en trilinéaire ou à moins de 16x, comme
-#   l'option des pilotes que les jeux Direct3D 12 n'ont pas : sols, routes et murs vus de biais
-#   restent nets au loin (VIctory-Fusion ; menu F1 : TEXTURE FILTERING).
+
+# L'image :
+#   filtrage anisotrope 16x pour les textures que le jeu filtre en trilinéaire ou à moins de 16x : sols,
+#   routes et murs vus de biais restent nets au loin (menu F1 : TEXTURE FILTERING) ;
 VICTORY_ANISOTROPY=16
-#   les textures échantillonnées au niveau de détail de l'image affichée et non de l'image
-#   calculée : le jeu ne compense pas son rendu réduit (biais 0 sur ses 64 samplers), ce que
-#   NVIDIA demande avec le DLSS : -0,58 en DLSS Qualité, -1 en Performance (VIctory-Fusion ;
-#   menu F1 : TEXTURE DETAIL).
+#   les textures échantillonnées au niveau de détail de l'image affichée et non de l'image calculée : le
+#   jeu ne compense pas son rendu réduit (biais 0 sur ses 64 samplers). « auto » : play-foxhound.ps1 le
+#   règle selon le mode, -0,58 quand le jeu calcule en 720p pour du 1080p (Series S, FSR Qualité), -1
+#   en FSR Performance, 0 en 1080p natif (menu F1 : TEXTURE DETAIL).
 VICTORY_MIP_BIAS=auto
-#
-# Réglages par mode (scripts\play-fusion.ps1), pas ici :
-# - VICTORY_PORT_CONSTANTS=1 (le tas de constantes lu en place par la carte) et
-#   VICTORY_WINDOWS_BAR_MB=512 (des fenêtres de mémoire dans la Resizable BAR) : sans
-#   génération d'images, 19,6 -> 23,2 fps. Avec elle, ils chargent la carte, qui devient la
-#   limite (20 calculées, 40 affichées, 30 au minimum au lieu de 38) et la BAR prend la
-#   mémoire des textures : seulement dans le mode sans génération d'images.
-# Essayés et laissés de côté : les tampons du jeu sur la carte à partir de 1 Mo seulement
-# (15,5 fps), VICTORY_WC_BAR (moins de dessins : des objets en moins), VICTORY_EARLY_ALL
-# (26 000 pipelines faites au chargement : 5 fps), VICTORY_TEXTURE_STAGE_MS=8 (pareil).

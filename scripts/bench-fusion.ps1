@@ -1,19 +1,21 @@
 ﻿# VIctory-Fusion : un essai mesuré. Lance le jeu avec des réglages donnés, passe les menus avec des touches
 # programmées (VICTORY_KEYS), le laisse tourner -Seconds secondes, le ferme, puis résume les lignes de fréquence
 # d'images du journal prises dans le monde (plus de -MinDraws dessins par image) pendant les -Measure dernières
-# secondes. Le résultat est ajouté à %LOCALAPPDATA%\victory\bench.txt.
+# secondes. Le résultat est ajouté à %LOCALAPPDATA%\victory-7600\bench.txt.
 #
-#   .\scripts\bench-fusion.ps1 -Name base -SeriesS -Dlss quality
-#   .\scripts\bench-fusion.ps1 -Name fg -SeriesS -Dlss quality -FrameGen
-#   .\scripts\bench-fusion.ps1 -Name x1080 -Res 1080 -More @{VICTORY_PORT_CONSTANTS='1'}
+#   .\scripts\bench-fusion.ps1 -Name base -SeriesS
+#   .\scripts\bench-fusion.ps1 -Name x-fsr-q -Res 1080 -Fsr quality
+#   .\scripts\bench-fusion.ps1 -Name sans-bar -SeriesS -More @{VICTORY_WINDOWS_BAR_MB=''}
+# (victory-7600 : sans DLSS par défaut ; -Fsr pour le FidelityFX du jeu à cette échelle.)
 #
 # Les parties sont sauvegardées avant (le jeu est fermé de force à la fin), et ce que le menu F1 a enregistré
 # est mis de côté pendant l'essai.
 param(
     [Parameter(Mandatory)][string]$Name,
     [switch]$SeriesS,
-    [string]$Res = '1440',
-    [string]$Dlss = 'quality',
+    [string]$Res = '1080',
+    [string]$Dlss = 'off',
+    [ValidateSet('off', 'quality', 'balanced', 'performance')][string]$Fsr = 'off',
     [switch]$FrameGen,
     [switch]$NoFrameGenReady,
     [int]$Fps = 1000,
@@ -27,7 +29,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'
-$results = Join-Path $env:LOCALAPPDATA 'victory\bench.txt'
+$results = Join-Path $env:LOCALAPPDATA 'victory-7600\bench.txt'
+New-Item -ItemType Directory -Force (Split-Path $results -Parent) | Out-Null
 
 $gameDir = $null
 foreach ($line in Get-Content (Join-Path $repo 'victory.toml') -Encoding UTF8) {
@@ -56,7 +59,7 @@ if (Test-Path $menuFile) { Move-Item $menuFile $aside -Force }
 $extra = @{ VICTORY_KEYS = $Keys; VICTORY_MOUSE_CAPTURE = '0' }
 foreach ($k in $More.Keys) { $extra[$k] = $More[$k] }
 $launchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'play-foxhound.ps1'), '-Exe', $gameExe,
-    '-Build', $Build, '-Res', $Res, '-Dlss', $Dlss, '-Fps', $Fps)
+    '-Build', $Build, '-Res', $Res, '-Dlss', $Dlss, '-Fsr', $Fsr, '-Fps', $Fps)
 if ($SeriesS) { $launchArgs += '-SeriesS' }
 if ($FrameGen) { $launchArgs += '-FrameGen' }
 if ($NoFrameGenReady) { $launchArgs += '-NoFrameGenReady' }

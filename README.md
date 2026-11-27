@@ -1,5 +1,10 @@
 # victory-DLSS4
 
+> **Branch `rx7600` (folder `victory-7600`):** the same layer set up for an Intel Core i5-13600KF,
+> a Radeon RX 7600 8 GB and 32 GB of DDR4: no NVIDIA files, the title's own FidelityFX upscaling,
+> constants read in place and Resizable BAR windows on, code built for x86-64-v3, a cache folder of
+> its own. Not measured on that PC yet. In French: [LISEZMOI-7600.md](LISEZMOI-7600.md).
+
 A fork of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
 (on [foxhound](https://github.com/readmet3xt-lab/foxhound), itself on
 [VIctory](https://github.com/Marvisak/VIctory)), tuned and measured on one PC: Ryzen 7 5700X3D,

@@ -1,5 +1,8 @@
-# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
+# victory-7600 (Radeon RX 7600): no DLSS by default; -Fsr quality|balanced|performance for the title's own
+# FidelityFX at that scale; its own cache folder (%LOCALAPPDATA%\victory-7600\cache).
+#   .\scripts\play-foxhound.ps1 -Exe ... -Res 1080 -Fsr quality   Series X, 1920x1080 output, 1280x720 scene
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
@@ -22,8 +25,12 @@ param(
     # 1080p screen (VIctory-Fusion); 1080to1440: scene 1920x1080 upscaled by the title; 4k: the stock Series X
     # output (3840x2160).
     [ValidateSet('1440', '1080', '1080to1440', '4k')][string]$Res = '1440',
-    # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README). victory-7600 (an
+    # AMD card): off by default.
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'off',
+    # victory-7600: the title's own FidelityFX upscaling at this scale (VICTORY_FSR_PATH, no NVIDIA files): with
+    # -Res 1080, quality is a 1280x720 scene, performance 960x540, for the 1920x1080 output.
+    [ValidateSet('off', 'quality', 'balanced', 'performance')][string]$Fsr = 'off',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
@@ -41,6 +48,9 @@ param(
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
+# victory-7600: translations and pipelines of its own, beside VIctory-Fusion's on a PC that has both (the saves
+# stay where they are).
+if (-not $env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'victory-7600\cache' }
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
@@ -109,6 +119,8 @@ if ($Dlss -ne 'off') {
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
+# victory-7600: the title's own FidelityFX at -Fsr's scale, where DLSS is not on.
+if ($Fsr -ne 'off' -and $settings.VICTORY_DLSS -ne '1') { $settings.VICTORY_FSR_PATH = '1'; $settings.VICTORY_DLSS_MODE = $Fsr }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 # VIctory-Fusion: this PC's own switches (pc-settings.txt in the repository's folder, lines VICTORY_X=value; an
 # empty value unsets one). They go over the settings above and under what the F1 menu saved, so the menu can still
@@ -128,6 +140,15 @@ foreach ($k in $menu.Keys) {
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# victory-7600: the layer follows VICTORY_MIP_BIAS=auto only with DLSS. Without it, the scale the title computes
+# its scene at is known here: log2 of it (Series S: 1280x720 for the 1920x1080 output; the title's FidelityFX at
+# -Fsr's scale; 1, no bias, for a scene at the output's size).
+if ($settings.VICTORY_MIP_BIAS -eq 'auto' -and $settings.VICTORY_DLSS -ne '1') {
+    $scales = @{ quality = 2.0 / 3; balanced = 0.58; performance = 0.5 }
+    $scale = if ($settings.VICTORY_FSR_PATH -eq '1' -and $scales.Contains($settings.VICTORY_DLSS_MODE)) { $scales[$settings.VICTORY_DLSS_MODE] }
+        elseif ($SeriesS) { 2.0 / 3 } else { 1.0 }
+    $settings.VICTORY_MIP_BIAS = ([math]::Log($scale, 2)).ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
+}
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
@@ -138,7 +159,7 @@ $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1') { [str
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -Fsr $Fsr$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {

@@ -1,10 +1,10 @@
 [alias]
 xtask = "run --quiet --package xtask --"
 
-# VIctory-Fusion: code generated for the processor of the PC that builds it
-# (here a Ryzen 7 5700X3D, Zen 3: AVX2, BMI2, FMA). The layer's own hot paths
-# (hashing, compares, copies, the shader translator) use them without runtime
-# checks. A build made this way runs on that PC and its like; remove these
-# lines to build one that runs on any x86-64 PC with AVX2.
+# victory-7600: code generated for x86-64-v3 (AVX2, BMI2, FMA, F16C, LZCNT, MOVBE), the instructions an
+# Intel Core i5-13600KF (Raptor Lake) and the Ryzen 7 5700X3D it is built on both have. The layer's own hot
+# paths (hashing, compares, copies, the shader translator) use them without runtime checks, as VIctory-Fusion's
+# `target-cpu=native` does; unlike it, a build made on one of these PCs runs on the other (`native` on a Ryzen
+# can use AMD-only instructions, SSE4a).
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=native"]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

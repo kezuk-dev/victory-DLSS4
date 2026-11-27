@@ -5027,6 +5027,8 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            // `VICTORY_ANISOTROPY` (VIctory-Fusion).
+            let desc = crate::sampler::host_layout(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)

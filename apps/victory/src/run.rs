@@ -88,37 +88,47 @@ pub fn run(
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
-    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    // `VICTORY_NATIVE_1080P=1` (VIctory-Fusion): the same patch for a
+    // 1920x1080 output, for a 1080p screen; it goes before the 1440p ones.
+    let native_1080p = std::env::var("VICTORY_NATIVE_1080P").as_deref() == Ok("1");
+    let render_1080p = !native_1080p && std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
+    let native_1440p =
+        native_1080p || render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        let output = if native_1080p { native_1440p::HD } else { native_1440p::QHD };
+        let (ow, oh) = output;
+        anyhow::ensure!(matches!(console, Console::SeriesX), "{ow}x{oh} output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())?;
+        let (w, h) = native_1440p::prepare(&mut prepared, output, render_1080p && upscaler.is_none())?;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}"));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
+            std::env::set_var("VICTORY_NATIVE_OUTPUT", format!("{ow}x{oh}"));
         }
+        let name = if native_1080p { "native-1080p" } else { "native-1440p" };
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size([ow, oh]);
                 println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT,
+                    "display        {ow}x{oh} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/{name}-upscaler-{}-sdr", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                println!("display        {ow}x{oh} SDR, scene {w}x{h}");
+                if render_1080p {
+                    cfg.cache_subdir("images/1080p-to-1440p-sdr")?
+                } else {
+                    cfg.cache_subdir(&format!("images/{name}-sdr"))?
+                }
             }
         }
     } else if let Some(mode) = upscaler {

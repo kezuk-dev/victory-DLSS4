@@ -4835,16 +4835,24 @@ impl State {
     /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
     /// GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
-            || self.depth != 0
-        {
+        // The output's size: `VICTORY_NATIVE_OUTPUT=WxH`, set by the runner
+        // with the patch (1920x1080 with `VICTORY_NATIVE_1080P=1`,
+        // VIctory-Fusion), else 2560x1440.
+        static OUTPUT: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+        let output = *OUTPUT.get_or_init(|| {
+            if std::env::var("VICTORY_NATIVE_1440P").as_deref() != Ok("1") {
+                return None;
+            }
+            Some(native_output(std::env::var("VICTORY_NATIVE_OUTPUT").ok().as_deref()))
+        });
+        let (width, height) = output?;
+        if self.depth != 0 {
             return None;
         }
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width, height) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -4875,7 +4883,7 @@ impl State {
             return None;
         }
         static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
+        FIRST.call_once(|| tracing::info!(width, height, "the frontend's legacy 4K projection drawn on the native target"));
         Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
     }
 
@@ -5861,9 +5869,28 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// The patched output's size from `VICTORY_NATIVE_OUTPUT` (`WxH`, set by the
+/// runner): 1920x1080 or 2560x1440, the latter for anything else.
+fn native_output(spec: Option<&str>) -> (f32, f32) {
+    match spec.map(str::trim) {
+        Some("1920x1080") => (1920.0, 1080.0),
+        _ => (2560.0, 1440.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn the_native_output_is_1080p_or_1440p() {
+        use super::native_output;
+        assert_eq!(native_output(Some("1920x1080")), (1920.0, 1080.0));
+        assert_eq!(native_output(Some(" 1920x1080 ")), (1920.0, 1080.0));
+        assert_eq!(native_output(Some("2560x1440")), (2560.0, 1440.0));
+        assert_eq!(native_output(Some("1280x720")), (2560.0, 1440.0));
+        assert_eq!(native_output(None), (2560.0, 1440.0));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

@@ -91,7 +91,7 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
 ];
 
-const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
+const RESOLUTIONS: [&str; 4] = ["1440", "1080", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
 #[derive(clap::Args, Clone, Debug)]
@@ -102,8 +102,9 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
-    /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output.
+    /// 1440: output and scene 2560x1440; 1080: output and scene 1920x1080,
+    /// for a 1080p screen; 1080to1440: scene 1920x1080 upscaled by the
+    /// title; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
@@ -187,6 +188,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
+            "1080" => set("VICTORY_NATIVE_1080P", "1"),
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
@@ -482,6 +484,23 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+    }
+
+    #[test]
+    fn a_1080p_screen_gets_a_1080p_output() {
+        let mut o = options();
+        o.res = "1080".to_owned();
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_NATIVE_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
+        assert_eq!(get("VICTORY_MENU_RES"), Some("1080"));
+        // what the menu saved goes over it, and Series S has no picture size of its own
+        let menu = parse_menu("VICTORY_MENU_RES=1440\r\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!((s.get("VICTORY_NATIVE_1080P"), s.get("VICTORY_NATIVE_1440P").map(String::as_str)), (None, Some("1")));
+        o.series_s = true;
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        assert!(!s.contains_key("VICTORY_NATIVE_1080P") && !s.contains_key("VICTORY_NATIVE_1440P"));
     }
 
     #[test]

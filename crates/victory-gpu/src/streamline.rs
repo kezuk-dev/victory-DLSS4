@@ -174,6 +174,10 @@ macro_rules! once {
     }};
 }
 
+/// Presents with frame generation on a thread of their own
+/// (`VICTORY_PRESENT_THREAD=1`, VIctory-Fusion).
+pub(crate) mod apart;
+
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {
@@ -1331,17 +1335,23 @@ pub(crate) struct Planes<'a> {
     pub size: [u32; 2],
 }
 
-/// What [`present_begins`] began, for [`present_ends`].
-pub(crate) struct Presenting {
-    token: *mut abi::FrameToken,
-    frame: u32,
+/// What a present takes from the submissions sent before it, taken on the
+/// thread that sends them, in their order ([`present_capture`]): the copy of
+/// the colour without the interface, and the latest upscaling's depth,
+/// motion vectors and camera if no present tagged them yet.
+pub(crate) struct Captured {
+    hudless: Option<ID3D12Resource>,
+    fresh: Option<(u64, Source, Source, plan::Camera)>,
 }
 
-/// Before our swap chain's Present of title frame `frame`: with frame
-/// generation, the frame's latency markers, constants and tags, and whether
-/// frame generation runs on it (it does when an upscaling was submitted
-/// since the last present).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Captured {}
+
+/// At our swap chain's present of a texture the title presents (`base`;
+/// `overlay`: an interface plane is composed over it): with frame
+/// generation, what [`present_begins`] tags, taken now, after the
+/// submissions before the present. `None` without frame generation.
+pub(crate) fn present_capture(base: &ID3D12Resource, overlay: bool) -> Option<Captured> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -1354,7 +1364,34 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
-    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    let hudless = if !overlay && hudless_wanted() { hudless_for(base) } else { None };
+    let fresh = {
+        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        latest
+            .as_ref()
+            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+    };
+    if let Some((id, ..)) = &fresh {
+        PRESENTED_ID.store(*id, Relaxed);
+    }
+    Some(Captured { hudless, fresh })
+}
+
+/// What [`present_begins`] began, for [`present_ends`].
+pub(crate) struct Presenting {
+    token: *mut abi::FrameToken,
+    frame: u32,
+}
+
+/// Before our swap chain's Present of title frame `frame`: with frame
+/// generation, the frame's latency markers, constants and tags, and whether
+/// frame generation runs on it (it does when an upscaling was submitted
+/// since the last present).
+/// `captured`: what [`present_capture`] took for this present (on the thread
+/// that sends the submissions; this may run on another, [`apart`]).
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, captured: Captured) -> Option<Presenting> {
+    let Captured { hudless, fresh } = captured;
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
     let began = std::time::Instant::now();
@@ -1374,16 +1411,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = if let Some((id, depth, motion, camera)) = fresh {
-        PRESENTED_ID.store(id, Relaxed);
+    let on = if let Some((_, depth, motion, camera)) = fresh {
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
@@ -1944,9 +1973,10 @@ pub(crate) fn line(frames: f64) {
     }
     if plan.framegen {
         tracing::info!(
-            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}",
+            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}{}",
             FG_STATUS.load(Relaxed),
-            if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
+            if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" },
+            if apart::on() { format!("; presents on their own thread, depth and motion copied for {} frames so far", apart::copied()) } else { String::new() }
         );
         // Where the time of a frame goes in Streamline's calls.
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();

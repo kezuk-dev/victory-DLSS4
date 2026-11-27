@@ -71,9 +71,18 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# VIctory-Fusion: thin LTO and one codegen unit, as Belobug/VIctory-Belobug-AMD
+# (#96) and victory-gta6 build: a frame waits for the layer's submitting
+# thread, which hashes, copies and translates across crates, so cross-crate
+# inlining pays for the slower build.
+lto = "thin"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
+# (Built faster than the release build: no LTO, codegen in parallel.)
 [profile.diag]
 inherits = "release"
+lto = false
+codegen-units = 16

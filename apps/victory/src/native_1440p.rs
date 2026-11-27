@@ -19,48 +19,89 @@ use victory_loader::PreparedImage;
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
+/// The 1920x1080 output (`VICTORY_NATIVE_1080P=1`, VIctory-Fusion): the same
+/// four fields as the 1440p one, for a 1080p screen. The title's own mode
+/// list has 1920x1080 (Belobug/VIctory-Belobug-AMD `resolution.rs`, its
+/// `VICTORY_OUTPUT=1920x1080`: about 16 ms less of the card a frame than 4K
+/// there), and the scanout reservation is sized for it as for 1440p.
+pub(super) const HD: (u32, u32) = (1920, 1080);
+/// The 2560x1440 output.
+pub(super) const QHD: (u32, u32) = (WIDTH, HEIGHT);
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
+/// The title's own mode list (+0x615c0c0: 1280x720, 1664x936, 1920x1080,
+/// 2560x1440, then [`SDR_MODE`], 3840x2160) holds 2560x1440 one entry
+/// before: the title takes the largest, so for a 1080p output that entry
+/// is made 1920x1080 too (with only the 4K one patched it made a 2560x1440
+/// output, run of 2026-11-27 18:25).
+const QHD_MODE: u32 = 0x0615_c0f0;
+const STOCK_QHD_MODE: [u8; 16] = [0, 10, 0, 0, 160, 5, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
+/// After the back buffers are made in their pool: `cmp rax, 1FFFFFh; jbe +1;
+/// int3`, a stop unless under 2 MB of the pool is left. The 1080p output
+/// keeps the stock 64 MB pool and jumps over it (`jbe` made `jmp`), as
+/// Belobug/VIctory-Belobug-AMD's `VICTORY_OUTPUT=1920x1080` does
+/// (`resolution.rs` `POOL_CHECK`): with a pool sized for two 1080p buffers,
+/// as the 1440p output has, the title's back buffer allocation failed
+/// (E_INVALIDARG, its `int3` at +0x56a2afd, run of 2026-11-27 18:22).
+const POOL_CHECK: u32 = 0x0247_af25;
+const STOCK_POOL_CHECK: [u8; 9] = [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc];
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
-pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+/// Patches `image` for an `output` of [`QHD`] or [`HD`]; the scene is drawn
+/// at the output's size, or at 1920x1080 with `render_1080p`. Returns the
+/// scene's size.
+pub(super) fn prepare(image: &mut PreparedImage, output: (u32, u32), render_1080p: bool) -> Result<(u32, u32)> {
+    ensure!(output == QHD || output == HD, "only a 2560x1440 or a 1920x1080 output is known");
+    let (width, height) = output;
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "1440p output is only known for the retail build {RETAIL_BUILD}"
+        "{width}x{height} output is only known for the retail build {RETAIL_BUILD}"
     );
 
     let mode = field::<16>(image, SDR_MODE)?;
     ensure!(*mode == STOCK_SDR_MODE, "unexpected Series X SDR mode");
-    mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
-    mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
+    mode[..4].copy_from_slice(&width.to_le_bytes());
+    mode[4..8].copy_from_slice(&height.to_le_bytes());
+    if output == HD {
+        let qhd = field::<16>(image, QHD_MODE)?;
+        ensure!(*qhd == STOCK_QHD_MODE, "unexpected 2560x1440 mode");
+        qhd[..4].copy_from_slice(&width.to_le_bytes());
+        qhd[4..8].copy_from_slice(&height.to_le_bytes());
+    }
 
     // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
     // rounded to 2 MiB, matching the title's allocation check.
     let texture = Texture::new(&TextureDesc {
         dimension: Dimension::Tex2d,
-        width: WIDTH,
-        height: HEIGHT,
+        width,
+        height,
         depth_or_array: 1,
         mips: 1,
         format: 28,
         samples: 1,
         swizzle: Swizzle::SW_64KB_D_X,
     })
-    .map_err(|error| anyhow::anyhow!("1440p scanout layout: {error:?}"))?;
+    .map_err(|error| anyhow::anyhow!("{width}x{height} scanout layout: {error:?}"))?;
     let pool_size =
         u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
     let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
     ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
-    reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
+    if output == HD {
+        // The stock pool, and no stop for what is left of it.
+        let check = field::<9>(image, POOL_CHECK)?;
+        ensure!(*check == STOCK_POOL_CHECK, "unexpected back buffer pool check");
+        check[6] = 0xeb;
+    } else {
+        let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
+        reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
+    }
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
-    *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
+    let (render_width, render_height) = if render_1080p { HD } else { output };
+    *scale = (render_width as f32 / width as f32).to_le_bytes();
 
     // Settings lays out its preview panels with a viewport setter of its
     // own that loads the legacy UI size (3840x2160) even when a 1440p UI
@@ -161,19 +202,61 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
+        for (output, render_1080p, scene) in
+            [(QHD, false, (2560, 1440)), (QHD, true, (1920, 1080)), (HD, false, (1920, 1080)), (HD, true, (1920, 1080))]
+        {
             let mut image = victory_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
+            assert_eq!(prepare(&mut image, output, render_1080p).unwrap(), scene);
             let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
-            assert_eq!(mode[..4], WIDTH.to_le_bytes());
-            assert_eq!(mode[4..8], HEIGHT.to_le_bytes());
+            assert_eq!(mode[..4], output.0.to_le_bytes());
+            assert_eq!(mode[4..8], output.1.to_le_bytes());
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
-            assert_eq!((WIDTH as f32 * scale) as u32, scene.0);
+            assert_eq!((output.0 as f32 * scale) as u32, scene.0);
             let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
             let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
             assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
+            // 1080p: the stock pool, its left-over stop jumped over; 1440p:
+            // the pool sized for its two buffers, the stop as it was.
+            let reservation = *field::<5>(&mut image, SCANOUT_RESERVATION).unwrap();
+            let check = *field::<9>(&mut image, POOL_CHECK).unwrap();
+            let qhd = *field::<16>(&mut image, QHD_MODE).unwrap();
+            assert_eq!(qhd[..8], if output == HD { mode[..8].to_vec() } else { STOCK_QHD_MODE[..8].to_vec() });
+            if output == HD {
+                assert_eq!(reservation, [0xb9, 0, 0, 0, 4]);
+                assert_eq!(check[6], 0xeb);
+                let mut expected = STOCK_POOL_CHECK;
+                expected[6] = 0xeb;
+                assert_eq!(check, expected);
+            } else {
+                assert_ne!(reservation, [0xb9, 0, 0, 0, 4]);
+                assert_eq!(check, STOCK_POOL_CHECK);
+            }
             // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare(&mut image, render_1080p).is_err());
+            assert!(prepare(&mut image, output, render_1080p).is_err());
+        }
+    }
+
+    /// Without the title: the 1080p scanout pair fits the title's check
+    /// (two 64 KiB-aligned buffers, rounded to 2 MiB, under the stock 64 MiB
+    /// reservation), as the 1440p one does.
+    #[test]
+    fn scanout_reservations_fit_the_stock_pool() {
+        for (width, height) in [QHD, HD] {
+            let texture = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_D_X,
+            })
+            .unwrap();
+            let pool = (texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20);
+            assert!(pool >= u64::from(width) * u64::from(height) * 4 * 2, "{width}x{height}: {pool}");
+            assert!(pool <= 64 << 20, "{width}x{height}: {pool}");
+            assert_eq!(pool % (2 << 20), 0);
         }
     }
 
@@ -187,11 +270,11 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for native in [false, true] {
+        for native in [None, Some(QHD), Some(HD)] {
             for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
                 let mut image = victory_loader::prepare(&bytes).unwrap();
-                if native {
-                    prepare(&mut image, false).unwrap();
+                if let Some(output) = native {
+                    prepare(&mut image, output, false).unwrap();
                 }
                 prepare_upscaler(&mut image, mode).unwrap();
                 assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);

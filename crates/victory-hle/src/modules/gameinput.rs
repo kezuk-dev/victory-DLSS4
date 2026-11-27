@@ -86,6 +86,93 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// GTA V PC-style keys for the stand-in pad (`VICTORY_KBM_GTA=1`, off by
+/// default), from Belobug/VIctory-Belobug-AMD pull request #295: the left
+/// stick stays W/A/S/D and the right one I/J/K/L (the mouse device moves the
+/// camera itself), and while the stand-in pad is the one in use the left and
+/// right mouse buttons are the triggers (LT aim, RT shoot) and the middle one
+/// R3. The host reports left/right modifiers (`0xA0..=0xA5`), not
+/// `0x10..=0x12`.
+const GTA_BUTTONS: [(u8, u32); 26] = [
+    (0x1B, MENU),           // Esc
+    (b'P', MENU),           // Pause / map
+    (b'V', VIEW),           // Camera
+    (0xA0, A),              // Left Shift: sprint
+    (0xA1, A),              // Right Shift: sprint
+    (0x0D, A),              // Enter: confirm (menus)
+    (0x20, X),              // Space: jump / climb
+    (b'X', X),              // X
+    (b'R', B),              // Reload / melee
+    (0x08, B),              // Backspace: back (menus)
+    (b'F', Y),              // Enter / leave a vehicle
+    (0x09, LEFT_SHOULDER),  // Tab: weapon wheel (LB)
+    (b'Q', RIGHT_SHOULDER), // Q: cover / handbrake (RB)
+    (0xA2, LEFT_STICK),     // Left Ctrl: crouch / horn (L3)
+    (0xA3, LEFT_STICK),     // Right Ctrl: crouch / horn (L3)
+    (b'C', RIGHT_STICK),    // C: look behind (R3)
+    (0x14, RIGHT_STICK),    // Caps Lock (R3)
+    (b'H', RIGHT_STICK),    // H (R3)
+    (b'E', RIGHT),          // E: interact (D-pad right)
+    (0x27, RIGHT),          // Right arrow
+    (0x26, UP),             // Up arrow: phone (D-pad up)
+    (b'M', UP),             // M: phone (D-pad up)
+    (0x28, DOWN),           // Down arrow: minimap (D-pad down)
+    (b'Z', DOWN),           // Z: minimap (D-pad down)
+    (0x25, LEFT),           // Left arrow (D-pad left)
+    (b'G', LEFT),           // G: throw (D-pad left)
+];
+
+/// An opt-in switch's value: `1`, `true`, `yes` or `on`, whatever the case
+/// and the spaces around it.
+fn parse_env_flag(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// `VICTORY_KBM_GTA=1`: the stand-in pad takes [`GTA_BUTTONS`].
+fn gta_kbm() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
+    *ON
+}
+
+/// The mouse buttons `[left, right, middle]` as the stand-in pad's: a press
+/// counts only if it began while `eligible` (our window had the focus), so
+/// that the click that brings the window to the front, or a button held in
+/// another program, fires nothing until it is let go and pressed again.
+/// (Belobug/VIctory-Belobug-AMD #295.)
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseButtons {
+    seeded: bool,
+    prev: [bool; 3],
+    captured: [bool; 3],
+}
+
+#[cfg(any(windows, test))]
+impl MouseButtons {
+    #[cfg(windows)]
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn update(&mut self, down: [bool; 3], eligible: bool) -> [bool; 3] {
+        if !self.seeded {
+            self.seeded = true;
+            self.prev = down;
+            self.captured = [false; 3];
+            return self.captured;
+        }
+        for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
+            if !is_down {
+                *captured = false;
+            } else if !*prev && eligible {
+                *captured = true;
+            }
+            *prev = is_down;
+        }
+        self.captured
+    }
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -152,9 +239,21 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// What the mouse adds to the stand-in pad with `VICTORY_KBM_GTA=1`
+    /// (triggers and R3); `active`: the stand-in pad is the one in use (no
+    /// host pad has taken over). Nothing by default.
+    fn mouse_pad(&mut self, _active: bool) -> PadState {
+        PadState::default()
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_for(keys, gta_kbm())
+}
+
+/// The stand-in pad of `keys`: [`GTA_BUTTONS`] with `gta`, else
+/// [`FALLBACK_BUTTONS`] and the Z/C triggers.
+fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -162,13 +261,14 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: table
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        left_trigger: if gta { 0.0 } else { on(b'Z') },
+        right_trigger: if gta { 0.0 } else { on(b'C') },
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
@@ -472,12 +572,13 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, mouse_pad) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
+            (pads, source.keys(), source.mouse(), source.mouse_pad(stand_in_active))
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse, mouse_pad);
         self.deliver(events);
     }
 
@@ -524,12 +625,14 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        mouse_pad: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        let stand_in = merged(fallback(&keys), mouse_pad);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -538,7 +641,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1234,6 +1337,8 @@ mod host {
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
+        /// The mouse buttons as the stand-in pad's (`VICTORY_KBM_GTA=1`).
+        mouse_buttons: MouseButtons,
     }
 
     impl Host {
@@ -1318,6 +1423,24 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn mouse_pad(&mut self, active: bool) -> PadState {
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            if !gta_kbm() || !active || menu_open {
+                self.mouse_buttons.reset();
+                return PadState::default();
+            }
+            // SAFETY: plain virtual-key state queries.
+            let down = [0x01, 0x02, 0x04].map(|vk| unsafe { GetAsyncKeyState(vk) } < 0);
+            let [left, right, middle] = self.mouse_buttons.update(down, focused());
+            PadState {
+                // Left: shoot (RT); right: aim (LT); middle: look behind (R3).
+                right_trigger: if left { 1.0 } else { 0.0 },
+                left_trigger: if right { 1.0 } else { 0.0 },
+                buttons: if middle { RIGHT_STICK } else { 0 },
+                ..Default::default()
+            }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1521,6 +1644,8 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        mouse_pad: PadState,
+        mouse_active_log: Vec<bool>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1535,6 +1660,11 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
+        }
+        fn mouse_pad(&mut self, active: bool) -> PadState {
+            let mut host = self.0.lock().unwrap();
+            host.mouse_active_log.push(active);
+            if active { host.mouse_pad } else { PadState::default() }
         }
     }
 
@@ -1936,5 +2066,75 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn gta_keys_map_pc_style_and_the_mouse_buttons_join_the_stand_in_pad() {
+        let keys = vec![
+            key(b'W'),
+            key(0xA0), // Left Shift: A (sprint)
+            key(0x20), // Space: X (jump)
+            key(b'R'), // R: B (reload)
+            key(b'F'), // F: Y (vehicle)
+            key(0x09), // Tab: LB (weapon wheel)
+            key(b'Q'), // Q: RB (cover)
+            key(0xA2), // Left Ctrl: L3 (crouch)
+            key(b'C'), // C: R3 (look behind), not RT
+            key(b'E'), // E: D-pad right (interact)
+            key(b'Z'), // Z: D-pad down (minimap), not LT
+            key(b'V'), // V: View (camera)
+            key(0x1B), // Esc: Menu
+        ];
+        let mapped = fallback_for(&keys, true);
+        assert_eq!(
+            mapped.buttons,
+            A | X | B | Y | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | RIGHT_STICK | RIGHT | DOWN | VIEW | MENU
+        );
+        assert_eq!((mapped.left_y, mapped.left_trigger, mapped.right_trigger), (1.0, 0.0, 0.0));
+        // Without the switch, the table of before.
+        let plain = fallback_for(&[key(b'Z'), key(b'C'), key(0x20)], false);
+        assert_eq!((plain.buttons, plain.left_trigger, plain.right_trigger), (0, 1.0, 1.0));
+
+        // What the mouse adds merges into the stand-in pad.
+        let (hub, host) = fake_with(true);
+        {
+            let mut h = host.lock().unwrap();
+            h.keys = vec![key(b'W')];
+            h.mouse_pad = PadState { buttons: RIGHT_STICK, left_trigger: 1.0, right_trigger: 1.0, ..Default::default() };
+        }
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let got = pad(r);
+        assert_eq!(got.buttons, RIGHT_STICK);
+        assert_eq!((got.left_y, got.left_trigger, got.right_trigger), (1.0, 1.0, 1.0));
+        release(r);
+
+        assert!(parse_env_flag("1") && parse_env_flag(" true ") && parse_env_flag("YES"));
+        assert!(!parse_env_flag("0") && !parse_env_flag(" 0 ") && !parse_env_flag("false") && !parse_env_flag(""));
+    }
+
+    #[test]
+    fn a_mouse_button_held_from_elsewhere_fires_nothing_until_pressed_again() {
+        let mut buttons = MouseButtons::default();
+        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, false], false), [false; 3]);
+        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, true], true), [true, false, true]);
+        assert_eq!(buttons.update([true, false, true], false), [true, false, true]);
+        assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+    }
+
+    #[test]
+    fn a_host_pad_takes_the_mouse_off_the_stand_in_pad() {
+        let (hub, host) = fake_with(false);
+        host.lock().unwrap().pads[0] = Some(PadState { buttons: A, ..Default::default() });
+        hub.poll();
+        assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&false));
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
     }
 }

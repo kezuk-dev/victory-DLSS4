@@ -18,9 +18,10 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
-    # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
-    # the title; 4k: the stock Series X output (3840x2160).
-    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
+    # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080: output and scene 1920x1080, for a
+    # 1080p screen (VIctory-Fusion); 1080to1440: scene 1920x1080 upscaled by the title; 4k: the stock Series X
+    # output (3840x2160).
+    [ValidateSet('1440', '1080', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
@@ -34,6 +35,9 @@ param(
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
+    # VIctory-Fusion: a mode's own switches (scripts\play-fusion.ps1), under pc-settings.txt and what the F1 menu
+    # saved. An empty value unsets one.
+    [hashtable]$Base = @{},
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -48,7 +52,7 @@ if (Test-Path -LiteralPath $menuFile) {
 }
 $fpsWanted = $Fps
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
-if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
+if ($menu['VICTORY_MENU_RES'] -in '1440', '1080', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
@@ -86,6 +90,7 @@ $settings = @{
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
+    elseif ($Res -eq '1080') { $settings.VICTORY_NATIVE_1080P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
 if ($Dlss -ne 'off') {
@@ -105,6 +110,19 @@ if ($Dlss -ne 'off') {
     }
 }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
+# VIctory-Fusion: this PC's own switches (pc-settings.txt in the repository's folder, lines VICTORY_X=value; an
+# empty value unsets one). They go over the settings above and under what the F1 menu saved, so the menu can still
+# change them, and a restart from the menu keeps them.
+foreach ($k in $Base.Keys) { if ($Base[$k]) { $settings[$k] = $Base[$k] } else { $settings.Remove($k) } }
+$pcFile = Join-Path $repo 'pc-settings.txt'
+if (Test-Path -LiteralPath $pcFile) {
+    foreach ($line in Get-Content -LiteralPath $pcFile) {
+        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
+            $v = $Matches[2].Trim()
+            if ($v) { $settings[$Matches[1]] = $v } else { $settings.Remove($Matches[1]) }
+        }
+    }
+}
 foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }

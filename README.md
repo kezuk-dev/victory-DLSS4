@@ -1,3 +1,33 @@
+# victory-DLSS4
+
+A fork of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(on [foxhound](https://github.com/readmet3xt-lab/foxhound), itself on
+[VIctory](https://github.com/Marvisak/VIctory)), tuned and measured on one PC: Ryzen 7 5700X3D,
+GeForce RTX 4060 Ti 8 GB, 32 GB of RAM, a 1080p screen. GPL-3.0-or-later, as its bases.
+
+**This repository contains no game files and no NVIDIA files.** You need your own copy of the
+title; NVIDIA's DLSS files are fetched from NVIDIA by `Get-NVIDIA-DLSS.cmd`.
+
+What it adds to VIctory-NVIDIA (details and measurements, in French: [LISEZMOI-FUSION.md](LISEZMOI-FUSION.md)):
+
+- DLSS Frame Generation's `Present` on a thread of its own (`VICTORY_PRESENT_THREAD=1`), with the
+  depth and motion vectors copied aside: frame generation no longer blocks the thread that
+  prepares every submission (14 frames rendered and 28 shown a second before, 20 and 42 after).
+- Forced 16x anisotropic filtering (`VICTORY_ANISOTROPY`) and a level bias matched to the DLSS
+  scale (`VICTORY_MIP_BIAS=auto`): the title samples its textures with no bias at all.
+- A native 1920x1080 Series X output (`-Res 1080`, `VICTORY_NATIVE_1080P=1`), after Belobug's
+  `VICTORY_OUTPUT` and DexNom's 1440p patch.
+- GTA V PC-style keys for the keyboard's stand-in pad (`VICTORY_KBM_GTA=1`), from
+  Belobug/VIctory-Belobug-AMD #295.
+- The render target reserve sized for 1080p (`VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536`): 1.9 GB of
+  an 8 GB card back to textures.
+- Thin LTO, one codegen unit and `target-cpu=native`; a French launcher (`Jouer.cmd`); a
+  benchmark script that plays and measures (`scripts/bench-fusion.ps1`).
+
+The upstream README follows.
+
+---
+
 # VIctory on NVIDIA
 
 ## Quick start: how to run it

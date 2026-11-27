@@ -9774,6 +9774,9 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // The present before, if a thread of its own makes it
+        // (`crate::streamline::apart`): the back buffer index moves there.
+        crate::streamline::apart::wait();
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -9993,6 +9996,12 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // Frame generation: what this present tags, taken after the
+            // submissions before it; with a thread of its own for the
+            // present, the depth and motion vectors copied into ours here.
+            let mut captured = crate::streamline::present_capture(texture, composed);
+            let apart = crate::streamline::apart::on()
+                && captured.as_mut().is_some_and(|c| crate::streamline::apart::keep(list, &|r| copy.keep(r), c, frame));
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10018,19 +10027,28 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            // Frame generation: the frame's markers, constants and tags.
-            let presenting = crate::streamline::present_begins(
-                frame,
-                crate::streamline::Planes {
-                    base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
-                    size: [width, height],
-                },
-            );
-            let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
+            let planes = || crate::streamline::Planes {
+                base: (texture, state_u32),
+                overlay: overlay.filter(|_| composed),
+                size: [width, height],
+            };
+            // With frame generation and `VICTORY_PRESENT_THREAD=1`, a thread
+            // of ours presents (its call returns about half a frame later);
+            // else, or if it cannot, here.
+            let captured = match captured {
+                Some(c) if apart => crate::streamline::apart::send(&p.swap_chain, frame, planes(), c).err(),
+                other => other,
+            };
+            if let Some(captured) = captured {
+                // Frame generation: the frame's markers, constants and tags.
+                let presenting = crate::streamline::present_begins(frame, planes(), captured);
+                let called = crate::streamline::present_called(&presenting);
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                crate::streamline::present_returned(called);
+                crate::streamline::present_ends(presenting);
+            } else if !apart {
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
@@ -10048,6 +10066,7 @@ impl Host {
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
+        crate::streamline::apart::wait();
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 

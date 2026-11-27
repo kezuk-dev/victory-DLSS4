@@ -1454,9 +1454,14 @@ mod host {
     }
 
     /// A scripted key's virtual key: a letter, a digit, or `Enter`, `Esc`,
-    /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
+    /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`, and (VIctory-Fusion, for
+    /// test drives with `VICTORY_KBM_GTA=1`) `Shift`, `Space`, `Ctrl`, as the
+    /// host reports them (the left ones).
     fn key_code(name: &str) -> Option<u8> {
         Some(match name.trim() {
+            "Shift" => 0xA0,
+            "Space" => 0x20,
+            "Ctrl" => 0xA2,
             "Enter" => 0x0D,
             "Esc" => 0x1B,
             "Tab" => 0x09,
@@ -1591,7 +1596,8 @@ mod host {
         // Holds are kept to a minute; unknown keys and bad numbers say nothing or fall back.
         assert_eq!(live_line("S 999", t).unwrap().hold, Duration::from_secs(60));
         assert_eq!(live_line("D x", t).unwrap().hold, Duration::from_millis(200));
-        assert!(live_line("Shift", t).is_none());
+        assert_eq!(live_line("Shift 2", t).unwrap().vk, 0xA0);
+        assert!(live_line("AltGr", t).is_none());
         assert!(live_line("", t).is_none());
     }
 

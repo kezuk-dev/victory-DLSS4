@@ -634,7 +634,13 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             if let Some(reflex) = functions.reflex_set_options {
                 let options = abi::ReflexOptions {
                     base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
+                    // `VICTORY_REFLEX_BOOST=1` (VIctory-Fusion): low latency with boost, the
+                    // card's clocks kept up while it waits for the CPU.
+                    mode: if std::env::var_os("VICTORY_REFLEX_BOOST").is_some_and(|v| v == "1") {
+                        abi::REFLEX_LOW_LATENCY_WITH_BOOST
+                    } else {
+                        abi::REFLEX_LOW_LATENCY
+                    },
                     frame_limit_us: 0,
                     use_markers_to_optimize: false,
                     virtual_key: 0,

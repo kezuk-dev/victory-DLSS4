@@ -69,6 +69,13 @@ if ($Check) {
     Write-Host "DLSS     : $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'présent' } else { 'absent (proposé au lancement)' })"
     Write-Host "HAGS     : $(if ($hagsOff) { 'désactivé : la génération d''images ne marchera pas' } else { 'activé' })"
     Write-Host "mémoire  : $ramGB Go de RAM, $commitGB Go de mémoire validable (RAM + fichier d'échange)"
+    # Le cache de shaders du pilote NVIDIA, plafonné par application : un fichier plein n'en garde plus.
+    $full = @(Get-ChildItem "$env:LOCALAPPDATA\NVIDIA\DXCache" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 2GB })
+    if ($full.Count) {
+        Write-Host "cache    : un fichier du cache de shaders NVIDIA est à 2 Go ($($full[0].Name)) : s'il est celui de la"
+        Write-Host '           couche, des pipelines se recompilent à chaque partie. Panneau de configuration NVIDIA >'
+        Write-Host '           Gérer les paramètres 3D > Taille du cache de shaders : Illimitée.'
+    }
     exit 0
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'Le jeu tourne déjà. Ferme-le d''abord.'; exit 1 }

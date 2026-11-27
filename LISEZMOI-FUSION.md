@@ -105,7 +105,40 @@ Ce qui ne manque pas : les 850 dessins écartés par image sont tous voulus (les
 rayons, désactivées faute de structure accélératrice, et deux passes que foxhound retire : la brume
 de chaleur et la défragmentation des décalques). Aucun objet ne disparaît faute de pipeline.
 
+## Essais en exploration (2026-11-27, nuit)
 
+Un banc plus dur : le personnage court (Maj) en ligne droite, tourne, recourt
+(`scripts/bench-fusion.ps1 -Keys '...,75-140:W,75-140:Shift,140-143:L,...'` ; les touches programmées
+connaissent maintenant `Shift`, `Space` et `Ctrl`). Mode 1, images calculées par seconde dans chaque
+phase :
+
+| Essai | Phase 1 | Phase 2 | Phase 3 (vue plus lourde) |
+|---|---|---|---|
+| Référence | 20,7 | 20,1 | 17,8 |
+| `VICTORY_HELPER_PRIORITY=1` (threads d'aide plus prioritaires) | 20,0 | 19,7 | 17,4 |
+| `VICTORY_REFLEX_BOOST=1` (Reflex « boost », ajouté) | 20,1 | 20,0 | 17,5 |
+| Pools de threads par défaut (8 / 6 / 4) | 20,4 | 20,1 | 17,8 |
+| `VICTORY_FAULT_UNLOCKED=1` (fautes d'écriture sans verrou) | 20,1 | 20,1 | 18,0 |
+
+Aucun ne gagne : tous restent à l'écart près. Un profil du processeur
+([diagnostics] `VICTORY_PROFILE`) montre que le thread de soumission passe le plus de temps
+dans les vérifications de copies réparties sur les threads d'aide, la mise à jour des copies et le
+suivi des écritures, et dans le verrou des gardes d'écriture. Belobug a un correctif pour ce
+verrou (renderer port 6). Il touche au même code que la solution propre à VIctory-NVIDIA
+(`VICTORY_FAULT_UNLOCKED`) : il n'est pas repris, car mélanger les deux risquerait des
+écritures perdues.
+
+**Le cache de shaders du pilote NVIDIA.** Il est plafonné par application (un fichier de
+2 048 Mo). Faire *toutes* les pipelines connues d'avance (`victory warm` sans `--used` : 83 556,
+celles des parties anciennes comprises) l'a rempli. Depuis, le pilote n'y range plus rien, et
+environ 300 pipelines sont recompilées au début de chaque partie : saccades, et 3 à 8 images
+par seconde pendant une minute. Les pipelines à samplers fixes ne peuvent pas passer par la
+bibliothèque de la couche (le pilote NVIDIA y garde des places propres au processus, ce qui donne
+une lumière en paliers). Le remède : **Panneau de configuration NVIDIA > Gérer les paramètres 3D
+> Taille du cache de shaders : Illimitée.** `Jouer.cmd` ne fait que `warm --used` (les pipelines
+utilisées).
+
+## D'où vient chaque partie
 
 La base est **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** (sur foxhound),
 la seule des trois réglée et mesurée sur des cartes NVIDIA RTX : 26 à 30 images par seconde sur

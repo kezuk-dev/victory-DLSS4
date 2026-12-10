@@ -1,4 +1,4 @@
-# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -16,12 +16,14 @@
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('diag', 'release')][string]$Build = 'release',
+    [ValidateSet('diag', 'release', 'sysheap')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080: output and scene 1920x1080, for a
     # 1080p screen (VIctory-Fusion); 1080to1440: scene 1920x1080 upscaled by the title; 4k: the stock Series X
     # output (3840x2160).
-    [ValidateSet('1440', '1080', '1080to1440', '4k')][string]$Res = '1440',
+    # VIctory-Fusion: 1920x1080 at most; 1440, 1080to1440 and 4k are taken as 1080 (victory.exe holds to it too,
+    # VICTORY_MAX_1080P=0 lets them back).
+    [ValidateSet('1440', '1080', '1080to1440', '4k')][string]$Res = '1080',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
@@ -53,6 +55,7 @@ if (Test-Path -LiteralPath $menuFile) {
 $fpsWanted = $Fps
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
+if ($Res -ne '1080') { Write-Host "Picture $Res asked: 1920x1080 at most, the native 1080p output instead."; $Res = '1080' }
 if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
@@ -63,8 +66,34 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
     # Submission and copy machinery
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    # (2026-12-08, series K-L-M, at equal draws a frame: the built-in settings of `victory play` with
+    # VICTORY_FILL_TITLE=1 gave +1 to +1.5 fps in heavy scenes, and the texture queue full 3 times
+    # in 39 instead of about 25. Before: JOIN_PARTS 4, WIDE_BACK 0, JOIN_COPIES 0, CARD_STEPS 1,
+    # CARD_BUFFERS_MIN_KB 128, INDIRECT_BATCH 1, PRELUDE_UPLOADS 0, FILL_TITLE unset.)
+    # (2026-12-09, series Y and A, at equal draws: submissions joined 32 parts / 256 lists at a time
+    # instead of 8 / 48, 18.2 -> 18.9-19.6 fps in three pairs, and the landed lists reset by the helper
+    # thread rather than by the submitting thread, which the frame waits for (VICTORY_LAND_ASIDE),
+    # 19.5 in both runs. 64 / 1024 gave nothing more; 8 refresh helpers instead of 4 were slower.)
+    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '32'; VICTORY_JOIN_LISTS = '256'; VICTORY_LAND_ASIDE = '1'
+    VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_FILL_TITLE = '1'
+    # (2026-12-09, series O, P, Q, RAM at 3200: the title's stores and memcpy/memset into guarded memory
+    # done through our own view of the pages instead of a fault that opens the block under the guards'
+    # lock, 23.7-23.9 -> 24.9-25.2 fps, guard askings 163 -> 81 a frame; the places in the title's code
+    # that mostly store what is there already learned into a file and made to look first at load,
+    # 24.6 -> 24.8-25.5. Captures of the same view with and without: the same picture.)
+    VICTORY_STORE_BESIDE = '1'; VICTORY_COPY_BESIDE = '1'
+    VICTORY_WRITE_SITES = (Join-Path $env:LOCALAPPDATA 'victory\write-sites.txt')
+    # (2026-12-09, series AE-AH: the last physical core kept for the submitting thread alone, which the
+    # frame waits for, and the list translators and helpers at its priority: 26.3-27.0 fps in five runs
+    # against 23.7-25.8 in six, the submitting thread 34-35 ms a frame. A helper on the kept core's other
+    # half slowed it down: it wants the core alone.)
+    VICTORY_HELPER_PRIORITY = '1'; VICTORY_OWN_CORE = '1'
+    # (2026-12-09, series AP-AQ: a submission takes along what follows it in the line on another of the
+    # title's queues when its own has nothing behind it: 11.7 preparings a frame instead of 17.5, the
+    # submitting thread 33.6 ms instead of 35.7, 26.7 fps against 25.7 in five pairs.)
+    VICTORY_JOIN_QUEUES = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
@@ -114,6 +143,9 @@ if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math
 # empty value unsets one). They go over the settings above and under what the F1 menu saved, so the menu can still
 # change them, and a restart from the menu keeps them.
 foreach ($k in $Base.Keys) { if ($Base[$k]) { $settings[$k] = $Base[$k] } else { $settings.Remove($k) } }
+# A mode without frame generation puts windows on the card and textures up to 93 % (play-fusion.ps1); if the F1
+# menu turns frame generation on over it, its 1.5 to 2 GB would not fit: the share for frame generation instead.
+if ($FrameGen -and $Base.VICTORY_CARD_WINDOWS_MB) { $settings.Remove('VICTORY_CARD_WINDOWS_MB'); $settings.VICTORY_TEXTURE_ROOM_PERCENT = '75' }
 $pcFile = Join-Path $repo 'pc-settings.txt'
 if (Test-Path -LiteralPath $pcFile) {
     foreach ($line in Get-Content -LiteralPath $pcFile) {
@@ -164,5 +196,14 @@ $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
-try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
+# Every line goes to the log; only warnings and errors are echoed. Echoing every line to the console slowed the
+# pipe the layer writes into, and a full pipe holds the thread that logs (tens of thousands of lines a run).
+try {
+    & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object {
+        $line = "$_"; $writer.WriteLine($line)
+        # (Lines may carry colour codes around the level.)
+        if ($line -match '\b(WARN|ERROR)\b' -or $line -notmatch '^\S*\d{4}-\d\d-\d\dT') { $line }
+    }
+}
 finally { Pop-Location; $writer.Dispose() }
+

@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
-use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, TABLE_CBV_SPACE, USER_DATA_SPACE, table_cbv_register};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -91,8 +91,9 @@ impl Default for GraphicsState {
     }
 }
 
-/// Integer render target formats: D3D12 cannot blend into them.
-fn integer_format(f: DXGI_FORMAT) -> bool {
+/// Integer render target formats: D3D12 cannot blend into them (and a
+/// shader view of one takes no UNORM stand-in, `descriptor::host::neutral_for`).
+pub(crate) fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
         f,
         DXGI_FORMAT_R32G32B32A32_UINT
@@ -148,6 +149,224 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         }
     }
     host
+}
+
+/// Where the precompiled pipeline method 0x1c8's register block (0x17c to
+/// 0x184 bytes of GFX10 register values) keeps what a host pipeline needs.
+/// VIctory-Fusion: from Whiplash-NVIDIA (read from the title's blocks on
+/// LukeFarch's branch, 4ff43f8, 1c6e7aa; the target mask placed by its run
+/// R11 of 27 November over 11,213 blocks).
+mod regs {
+    /// `SPI_SHADER_COL_FORMAT`: 4 bits per target, 0 none.
+    pub const COL_FORMAT: usize = 0x70;
+    /// `CB_SHADER_MASK`: 4 bits per target, the channels the pixel program exports.
+    pub const SHADER_MASK: usize = 0x78;
+    /// `CB_TARGET_MASK`: 4 bits per target, the blend state's write masks.
+    pub const TARGET_MASK: usize = 0xcc;
+    /// `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL`, and front/back `DB_STENCILREFMASK`.
+    pub const DEPTH: usize = 0xb8;
+    pub const STENCIL: usize = 0xbc;
+    pub const STENCIL_MASKS: usize = 0xc0;
+    /// `CB_BLEND0_CONTROL` to `CB_BLEND7_CONTROL`.
+    pub const BLEND: usize = 0xd0;
+}
+
+/// A GFX10 compare function as D3D12's (NEVER 0 to ALWAYS 7).
+fn gfx_compare(f: u32) -> D3D12_COMPARISON_FUNC {
+    D3D12_COMPARISON_FUNC((f & 7) as i32 + 1)
+}
+
+/// A GFX10 stencil operation as D3D12's.
+fn gfx_stencil_op(op: u32) -> D3D12_STENCIL_OP {
+    match op & 0xf {
+        1 => D3D12_STENCIL_OP_ZERO,
+        3 | 4 => D3D12_STENCIL_OP_REPLACE,
+        5 => D3D12_STENCIL_OP_INCR_SAT,
+        6 => D3D12_STENCIL_OP_DECR_SAT,
+        7 => D3D12_STENCIL_OP_INVERT,
+        8 => D3D12_STENCIL_OP_INCR,
+        9 => D3D12_STENCIL_OP_DECR,
+        _ => D3D12_STENCIL_OP_KEEP,
+    }
+}
+
+/// A GFX10 blend factor as D3D12's.
+fn gfx_blend_factor(f: u32) -> D3D12_BLEND {
+    match f {
+        0 => D3D12_BLEND_ZERO,
+        2 => D3D12_BLEND_SRC_COLOR,
+        3 => D3D12_BLEND_INV_SRC_COLOR,
+        4 => D3D12_BLEND_SRC_ALPHA,
+        5 => D3D12_BLEND_INV_SRC_ALPHA,
+        6 => D3D12_BLEND_DEST_ALPHA,
+        7 => D3D12_BLEND_INV_DEST_ALPHA,
+        8 => D3D12_BLEND_DEST_COLOR,
+        9 => D3D12_BLEND_INV_DEST_COLOR,
+        10 => D3D12_BLEND_SRC_ALPHA_SAT,
+        13 | 19 => D3D12_BLEND_BLEND_FACTOR,
+        14 | 20 => D3D12_BLEND_INV_BLEND_FACTOR,
+        15 => D3D12_BLEND_SRC1_COLOR,
+        16 => D3D12_BLEND_INV_SRC1_COLOR,
+        17 => D3D12_BLEND_SRC1_ALPHA,
+        18 => D3D12_BLEND_INV_SRC1_ALPHA,
+        _ => D3D12_BLEND_ONE,
+    }
+}
+
+/// A GFX10 blend function as D3D12's.
+fn gfx_blend_op(f: u32) -> D3D12_BLEND_OP {
+    match f {
+        1 => D3D12_BLEND_OP_SUBTRACT,
+        2 => D3D12_BLEND_OP_MIN,
+        3 => D3D12_BLEND_OP_MAX,
+        4 => D3D12_BLEND_OP_REV_SUBTRACT,
+        _ => D3D12_BLEND_OP_ADD,
+    }
+}
+
+fn dword(bytes: &[u8], at: usize) -> u32 {
+    bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// The write mask of each target of a precompiled pipeline: the channels
+/// the pixel program exports (`shader`, 4 bits per target), of them those
+/// the blend state lets through (`written`). The console writes a channel
+/// only with both.
+fn write_masks(shader: u32, written: u32) -> [u8; 8] {
+    let both = shader & written;
+    std::array::from_fn(|i| ((both >> (4 * i)) & 0xf) as u8)
+}
+
+/// The input elements of the precompiled pipeline method's layout block:
+/// a header whose u32 at 0x4c counts the elements, then from 0x50 per
+/// element: u32 name length (with its NUL), the name, u32 semantic index,
+/// u32 format, u32 input slot, u32 offset, u32 slot class, u32 step rate.
+/// A block that does not parse to its end gives the elements before.
+fn precompiled_inputs(layout: &[u8]) -> Vec<(CString, D3D12_INPUT_ELEMENT_DESC)> {
+    let mut out = Vec::new();
+    let count = dword(layout, 0x4c).min(32);
+    let mut at = 0x50;
+    for _ in 0..count {
+        let len = dword(layout, at) as usize;
+        let Some(name) = layout.get(at + 4..at + 4 + len) else {
+            break;
+        };
+        let Ok(name) = CStr::from_bytes_until_nul(name) else {
+            break;
+        };
+        let f = at + 4 + len;
+        if layout.len() < f + 24 {
+            break;
+        }
+        out.push((
+            name.to_owned(),
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR::null(),
+                SemanticIndex: dword(layout, f),
+                Format: DXGI_FORMAT(crate::resource::pc_format(dword(layout, f + 4)) as i32),
+                InputSlot: dword(layout, f + 8),
+                AlignedByteOffset: dword(layout, f + 12),
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(dword(layout, f + 16) as i32),
+                InstanceDataStepRate: dword(layout, f + 20),
+            },
+        ));
+        at = f + 24;
+    }
+    out
+}
+
+impl GraphicsState {
+    /// The state of a pipeline of the precompiled method 0x1c8: from its
+    /// register block (`regs`) and input layout block (`layout`), drawing
+    /// into targets of `targets` and depth of `depth_format` (the method
+    /// names no formats: the pipeline is made per set of targets bound).
+    /// shortcut: nothing is culled, as the register that holds culling is
+    /// not confirmed.
+    pub(crate) fn precompiled(
+        regs: &[u8],
+        layout: &[u8],
+        targets: D3D12_RT_FORMAT_ARRAY,
+        depth_format: DXGI_FORMAT,
+        samples: u32,
+    ) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        let (names, inputs): (Vec<CString>, Vec<D3D12_INPUT_ELEMENT_DESC>) = precompiled_inputs(layout).into_iter().unzip();
+        g.names = names;
+        g.inputs = inputs
+            .into_iter()
+            .zip(&g.names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(name.as_ptr().cast()), ..e })
+            .collect();
+        let masks = write_masks(dword(regs, regs::SHADER_MASK), dword(regs, regs::TARGET_MASK));
+        g.blend.IndependentBlendEnable = true.into();
+        for (i, t) in g.blend.RenderTarget.iter_mut().enumerate() {
+            let c = dword(regs, regs::BLEND + 4 * i);
+            t.RenderTargetWriteMask = masks[i];
+            t.BlendEnable = (c & (1 << 30) != 0).into();
+            t.SrcBlend = gfx_blend_factor(c & 0x1f);
+            t.BlendOp = gfx_blend_op((c >> 5) & 7);
+            t.DestBlend = gfx_blend_factor((c >> 8) & 0x1f);
+            if c & (1 << 29) != 0 {
+                t.SrcBlendAlpha = gfx_blend_factor((c >> 16) & 0x1f);
+                t.BlendOpAlpha = gfx_blend_op((c >> 21) & 7);
+                t.DestBlendAlpha = gfx_blend_factor((c >> 24) & 0x1f);
+            } else {
+                (t.SrcBlendAlpha, t.BlendOpAlpha, t.DestBlendAlpha) = (t.SrcBlend, t.BlendOp, t.DestBlend);
+            }
+            // Alpha factors that name colour are not allowed for alpha.
+            for f in [&mut t.SrcBlendAlpha, &mut t.DestBlendAlpha] {
+                *f = match *f {
+                    D3D12_BLEND_SRC_COLOR => D3D12_BLEND_SRC_ALPHA,
+                    D3D12_BLEND_INV_SRC_COLOR => D3D12_BLEND_INV_SRC_ALPHA,
+                    D3D12_BLEND_DEST_COLOR => D3D12_BLEND_DEST_ALPHA,
+                    D3D12_BLEND_INV_DEST_COLOR => D3D12_BLEND_INV_DEST_ALPHA,
+                    D3D12_BLEND_SRC1_COLOR => D3D12_BLEND_SRC1_ALPHA,
+                    D3D12_BLEND_INV_SRC1_COLOR => D3D12_BLEND_INV_SRC1_ALPHA,
+                    f => f,
+                };
+            }
+        }
+        // Targets the shader exports nothing to keep their format but are
+        // not written.
+        let exports = dword(regs, regs::COL_FORMAT);
+        for i in 0..8 {
+            if (exports >> (4 * i)) & 0xf == 0 {
+                g.blend.RenderTarget[i].RenderTargetWriteMask = 0;
+                g.blend.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+        let depth = dword(regs, regs::DEPTH);
+        let stencil = dword(regs, regs::STENCIL);
+        let masks = dword(regs, regs::STENCIL_MASKS);
+        g.depth.DepthEnable = (depth & 2 != 0).into();
+        g.depth.DepthWriteMask = if depth & 4 != 0 { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO };
+        g.depth.DepthFunc = gfx_compare(depth >> 4);
+        g.depth.StencilEnable = (depth & 1 != 0).into();
+        g.depth.StencilReadMask = (masks >> 8) as u8;
+        g.depth.StencilWriteMask = (masks >> 16) as u8;
+        let face = |func: u32, ops: u32| D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: gfx_stencil_op(ops),
+            StencilPassOp: gfx_stencil_op(ops >> 4),
+            StencilDepthFailOp: gfx_stencil_op(ops >> 8),
+            StencilFunc: gfx_compare(func),
+        };
+        g.depth.FrontFace = face(depth >> 8, stencil);
+        g.depth.BackFace = if depth & 0x80 != 0 { face(depth >> 20, stencil >> 12) } else { g.depth.FrontFace };
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.targets = targets;
+        g.depth_format = depth_format;
+        g.samples.Count = samples.max(1);
+        g
+    }
+
+    /// Drawn as the console's rectangles: a precompiled pipeline names no
+    /// topology, and one drawn with rectangles needs the geometry stage
+    /// that completes them (`HostPipeline::rects`).
+    pub(crate) fn rectangles(&mut self) {
+        self.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        self.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+    }
 }
 
 impl GraphicsState {
@@ -366,6 +585,11 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Constant buffers of tables the shader reads as root CBVs: (the title's
+    /// root parameter, the entry's dword in the table), whether the shader
+    /// reads the entry through the view heap as well, and our root
+    /// parameter.
+    pub(crate) table_cbvs: Vec<((u8, u32), bool, u32)>,
 }
 
 impl Stage {
@@ -482,6 +706,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -573,6 +798,22 @@ impl HostPipeline {
                     });
                 }
             }
+            // Constant buffers of tables read as root CBVs: their copy is
+            // bound for each draw (`crate::draw::State::bind`).
+            for &(slot, dword, heap_too) in &t.table_cbvs {
+                stage.table_cbvs.push(((slot, dword), heap_too, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: table_cbv_register(slot, dword),
+                            RegisterSpace: TABLE_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
@@ -600,8 +841,12 @@ impl HostPipeline {
             }
         };
         // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // driver's table differ between runs: `library::with_static_samplers`),
+        // unless all of them were made at the start in a fixed order: then
+        // their places are in its name (`super::samplers`).
+        let tag = if samplers.is_empty() || !super::samplers::on() { None } else { super::samplers::tag(&samplers) };
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty() && tag.is_none());
+        let _tag = super::library::with_samplers_tag(tag);
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

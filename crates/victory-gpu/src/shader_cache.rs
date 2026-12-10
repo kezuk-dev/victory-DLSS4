@@ -77,6 +77,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_THREAD_TICKET",
+            "VICTORY_TABLE_ROOT_CBV",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -279,6 +280,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.table_cbvs.len() as u32);
+    for &(slot, dword, heap_too) in &s.table_cbvs {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+        word(&mut out, u32::from(heap_too));
+    }
     out
 }
 
@@ -347,6 +354,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut table_cbvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()? != 0));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -357,6 +369,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        table_cbvs,
     })
 }
 
@@ -384,6 +397,7 @@ mod tests {
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
+            table_cbvs: vec![(4, 12, false), (4, 20, true)],
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
                 constant_slot: 2,

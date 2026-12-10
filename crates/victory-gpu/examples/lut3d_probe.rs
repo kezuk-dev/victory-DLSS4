@@ -21,10 +21,18 @@
 //!   ones: the 2,032nd removes the device with DXGI_ERROR_DRIVER_INTERNAL_ERROR).
 //! - `BG_COMMIT=1`: the driver's background recompiles finished first.
 //!
+//! - `PRE=1`: the composite's three samplers made first of all, in a root signature
+//!   of their own (other registers), kept: the layer's fixed order
+//!   (`pipeline::samplers`).
+//!
 //! Found with it (2026-11-26, 4070 SUPER): every case filters, except a pipeline
 //! loaded from a library in a process that made other static samplers first
 //! (`SM66=1 LIB66_STORE=a.lib`, then `SM66=1 SHIFT=10 LIB66_LOAD=a.lib`): every
 //! sample is a table entry. See `pipeline::library::with_static_samplers`.
+//! And (2026-12-02, 4060 Ti): the same fault there; with the samplers made first
+//! in both processes (`SM66=1 PRE=1 LIB66_STORE=b.lib`, then `SM66=1 PRE=1
+//! SHIFT=10 LIB66_LOAD=b.lib`) it filters, 56 samples of 56: the driver gives a
+//! sampler one place whatever the root signature and register.
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -150,6 +158,46 @@ fn main() -> windows::core::Result<()> {
         let device = device.expect("an NVIDIA adapter");
         let fill = compile(s!("fill"));
         let probe = compile(s!("probe"));
+        // PRE=1: the composite's three samplers (as SRC66 has them, in its order) made
+        // first, in a root signature of their own, kept: the layer's way of giving
+        // static samplers the same places in the card's table in every process.
+        let _pre = if std::env::var_os("PRE").is_some() {
+            let mk = |reg: u32, filter: D3D12_FILTER| D3D12_STATIC_SAMPLER_DESC {
+                Filter: filter,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                MaxLOD: 12.0,
+                ShaderRegister: reg + 40,
+                ..Default::default()
+            };
+            let ss = [
+                mk(0, D3D12_FILTER_MIN_MAG_MIP_POINT),
+                mk(1, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT),
+                mk(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR),
+            ];
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumStaticSamplers: 3,
+                        pStaticSamplers: ss.as_ptr(),
+                        ..Default::default()
+                    },
+                },
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            println!("the composite's samplers made first (registers 40-42)");
+            Some(device.CreateRootSignature::<ID3D12RootSignature>(0, bytes)?)
+        } else {
+            None
+        };
         // SHIFT=<n>: n root signatures with static point samplers of their own made (and
         // kept) before the probe's, so its sampler lands elsewhere in the card's table.
         let mut shifted: Vec<ID3D12RootSignature> = Vec::new();

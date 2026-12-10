@@ -439,7 +439,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     /// Read at a time.
     const MOST: usize = 1 << 20;
     let sector = SECTOR as u64;
-    if offset % sector == 0 && out.len() % SECTOR == 0 && out.as_ptr() as usize % SECTOR == 0 {
+    if offset.is_multiple_of(sector) && out.len().is_multiple_of(SECTOR) && (out.as_ptr() as usize).is_multiple_of(SECTOR) {
         return read_overlapped(file, out, offset);
     }
     thread_local! {
@@ -629,16 +629,29 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+            .min(64);
+        let priority = worker_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
     });
     Some(scheduler)
 }
@@ -772,6 +785,22 @@ pub(crate) mod stream_log {
     }
 }
 
+/// The priority the workers run at (`VICTORY_DSTORAGE_PRIORITY`, a thread
+/// priority from -2 to 2; 0, the default: normal, as made). Their reading
+/// and unpacking (zlib, BCPack on the processor; the console's has a unit
+/// for it) took 1.6 processors in the heaviest cutscene shots, beside the
+/// title's threads and ours that a frame waits for, all at normal priority
+/// on a processor that was busy anyway (profile P1, 2026-12-01: 10.4 of 16
+/// logical processors busy, 105 ms a frame of 678 in the workers). Below
+/// normal they get what the frame leaves; while the title only loads,
+/// that is everything.
+fn worker_priority() -> i32 {
+    std::env::var("VICTORY_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(0, |p| p.clamp(-2, 2))
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
@@ -817,11 +846,25 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            let read_mb = READ_BYTES.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let reads = READS.swap(0, Ordering::Relaxed);
+            let repeats = REPEATS.swap(0, Ordering::Relaxed);
+            let inflating = INFLATING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let repeat_mb = REPEAT_BYTES.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let after = REPEAT_AFTER.each_ref().map(|b| b.swap(0, Ordering::Relaxed) / 1_000_000);
+            let headroom_mb = victory_gpu::host_headroom().map_or(0, |b| b >> 20);
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
+                read_mb_per_s = format_args!("{:.1}", read_mb / elapsed.as_secs_f64()),
+                reads,
+                inflating_workers = format_args!("{:.2}", inflating / elapsed.as_secs_f64()),
+                repeats,
+                repeat_mb_per_s = format_args!("{:.1}", repeat_mb / elapsed.as_secs_f64()),
+                repeat_mb_after_64m_256m_1g_4g_more = ?after,
+                headroom_mb,
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
@@ -1406,6 +1449,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    note_repeat(request);
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -1436,6 +1480,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let started = std::time::Instant::now();
+    let inflated = inflate_now(source, out);
+    INFLATING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    inflated
+}
+
+/// Nanoseconds workers spent inflating, for the summary.
+static INFLATING: AtomicU64 = AtomicU64::new(0);
+
+fn inflate_now(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1533,8 +1587,59 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     Ok(Cow::Owned(bytes))
 }
 
+/// With `VICTORY_DSTORAGE_REPEATS=1`: compressed requests from files the
+/// title asked before, by file, offset,
+/// size and options, within the last 500,000 asked; and the bytes they
+/// decompressed again (for the summary: whether keeping what was
+/// decompressed would spare the workers' inflating).
+static REPEATS: AtomicU64 = AtomicU64::new(0);
+static REPEAT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Of [`REPEAT_BYTES`], by how many bytes the title had asked to be
+/// decompressed since it asked the same: at most 64 MB, 256 MB, 1 GB, 4 GB,
+/// more (whether a small store of what was decompressed would hold them).
+static REPEAT_AFTER: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Run R1 (2026-12-03): in the busy seconds the title asks again for 50 to
+/// 98 % of what it asks, mostly more than 1 GB (often 4 GB) of others
+/// after: a store of what was decompressed would have to be gigabytes, on a
+/// machine left with 0.8-2 GB of commit. Off by default (its table holds up
+/// to 500,000 keys).
+fn note_repeat(request: &Request) {
+    type Key = (usize, u64, u32, u64);
+    /// The bytes asked so far, and by key, that count when it was asked last.
+    static SEEN: std::sync::Mutex<Option<(u64, std::collections::HashMap<Key, u64>)>> = std::sync::Mutex::new(None);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_REPEATS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    if request.options & MEMORY_SOURCE != 0 {
+        return;
+    }
+    let key = (request.source as usize, request.offset, request.source_size, request.options);
+    let size = u64::from(request.destination_size);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (asked, seen) = seen.get_or_insert_with(Default::default);
+    if seen.len() >= 500_000 {
+        seen.clear();
+    }
+    *asked += size;
+    if let Some(last) = seen.insert(key, *asked) {
+        REPEATS.fetch_add(1, Ordering::Relaxed);
+        REPEAT_BYTES.fetch_add(size, Ordering::Relaxed);
+        let after = *asked - last;
+        let bucket = [64u64 << 20, 256 << 20, 1 << 30, 4 << 30].iter().take_while(|&&b| after > b).count();
+        REPEAT_AFTER[bucket].fetch_add(size, Ordering::Relaxed);
+    }
+}
+
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes workers read from files, and the reads asked of the host, for the
+/// same summary.
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
 
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
@@ -1556,9 +1661,11 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
+        READS.fetch_add(1, Ordering::Relaxed);
         let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
+                READ_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                 done += n;
                 continue;
             }
@@ -2146,7 +2253,7 @@ mod tests {
         for round in 0..2 {
             for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
                 let file = Files::open_for_test(&path, mode);
-                let at: Vec<u64> = (0..READS).map(|_| random() % (len - SIZE as u64) & !15).collect();
+                let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
                 for pass in ["cold", "again"] {
                     let next = std::sync::atomic::AtomicUsize::new(0);
                     let busy = AtomicU64::new(0);

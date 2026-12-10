@@ -1,0 +1,28 @@
+[package]
+name = "victory-server"
+description = "A dedicated multiplayer server for VIctory-Fusion: players' positions and chat, joined with /connect from the F8 console."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-net = { path = "../../crates/victory-net" }
+blake3.workspace = true
+serde.workspace = true
+serde_json = "1"
+# The extensions (Lua 5.4, built from its sources: nothing to install on the host).
+mlua = { version = "0.12", features = ["lua54", "vendored", "serde"] }
+# The map's web page.
+tiny_http = "0.12"
+# Salts and session tokens of the accounts.
+getrandom = "0.4"
+# The link to a Vyron panel (vyron.rs): HTTPS calls to the site, rustls inside (nothing to install).
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+
+[lints]
+workspace = true

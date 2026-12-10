@@ -32,6 +32,9 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
+    /// With [`longest_first`]: the nanoseconds its last piece of a
+    /// submission's refreshes took.
+    pub(crate) cost: AtomicU64,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
@@ -589,7 +592,16 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
-/// [`window_card_for`] in the card's own memory.
+/// Windows outside buffers asked for a card side since the last windows
+/// line ([`windows_line`]): given one; kept in the PC's memory for the
+/// card's use (the room rule of [`window_room_for`]); kept there for
+/// `VICTORY_CARD_WINDOWS_MB`; the card refused the buffer.
+static WINDOW_ASKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`window_card_for`] in the card's own memory, while the card's use stays
+/// under four fifths of its budget. (Letting windows go up to the textures'
+/// line, `crate::resource::room_line`, was tried in series BL of
+/// LISEZMOI-FUSION.md: no frame gained.)
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
     if most == 0 || !cards() {
@@ -602,17 +614,75 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 10 * 8
     {
+        WINDOW_ASKS[1].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        WINDOW_ASKS[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        WINDOW_ASKS[3].fetch_add(1, Ordering::Relaxed);
+    } else {
+        WINDOW_ASKS[0].fetch_add(1, Ordering::Relaxed);
     }
     buffer
+}
+
+/// A line for the frame-rate line, while windows may have card sides
+/// (`VICTORY_CARD_WINDOWS_MB`): the windows outside buffers alive and their
+/// bytes, those of them with a card side, and since the last line the
+/// windows asked a card side for by what came of it, and those let go.
+pub(crate) fn windows_line() {
+    static LAST: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+    let most = window_card_most();
+    if most == 0 {
+        return;
+    }
+    // [windows, bytes, with a card side, their bytes]
+    let mut alive = [0u64; 4];
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        // Each copy once: a window may stand under several keys.
+        let mut seen = std::collections::HashSet::new();
+        for s in map.values().filter(|s| seen.insert(Arc::as_ptr(s) as usize)) {
+            alive[0] += 1;
+            alive[1] += s.len;
+            if s.card.is_some() {
+                alive[2] += 1;
+                alive[3] += s.len;
+            }
+        }
+    }
+    let asks = WINDOW_ASKS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let gone = [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)];
+    let since = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let since = [gone[0] - last[0], gone[1] - last[1]];
+        *last = gone;
+        since
+    };
+    tracing::info!(
+        "windows of title memory outside buffers: {} alive ({} MB), {} of them on the card ({} MB; {} of {} MB counted \
+         for VICTORY_CARD_WINDOWS_MB); since the line before {} given a card side, {} kept in the PC's memory for the \
+         card's use (over four fifths of its budget), {} for VICTORY_CARD_WINDOWS_MB, {} refused by the card; {} let \
+         go ({} MB)",
+        alive[0],
+        alive[1] >> 20,
+        alive[2],
+        alive[3] >> 20,
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+        most >> 20,
+        asks[0],
+        asks[1],
+        asks[2],
+        asks[3],
+        since[0],
+        since[1] >> 20,
+    );
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -764,6 +834,11 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
+///
+/// (Past 512 KiB instead of 4 MiB, in smaller pieces, the bytes submissions
+/// send up of their own, `crate::host::send`, took as long in the heaviest
+/// shots, 2 to 4.5 ms a frame for 18 to 25 MB, run S1: they go into the
+/// card's memory through the bus, about 10 GB/s, near what it carries.)
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > 4 << 20 {
@@ -1545,9 +1620,17 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the logical
+/// processors, 2 to 6 (`VICTORY_WIDE_THREADS=<n>`: n, 1 to 15). Asked once.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 15))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1562,6 +1645,15 @@ fn workers() -> &'static Workers {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                crate::cores::submit_core_for("victory-wide", false);
+                // Beside the submitting thread, on its kept core: awake for
+                // the next work a while longer (`VICTORY_WIDE_BESIDE_SPIN`
+                // microseconds, 300 unless given), on a processor nothing
+                // else is let run on.
+                let beside = i == 0 && crate::cores::beside_submit("victory-wide-0");
+                let awake = std::time::Duration::from_micros(
+                    std::env::var("VICTORY_WIDE_BESIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300),
+                );
                 let mut priority = crate::cores::Priority::new();
                 let workers = WORKERS.get().expect("made above");
                 loop {
@@ -1569,7 +1661,16 @@ fn workers() -> &'static Workers {
                     let job = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        if beside {
+                            let began = std::time::Instant::now();
+                            while workers.there.load(Ordering::Acquire) == 0 && began.elapsed() < awake {
+                                for _ in 0..16 {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                        } else {
+                            spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        }
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = jobs.pop_front() {
@@ -1656,21 +1757,156 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    // For [`wide_line`]: who took the pieces, and when the first helper came.
+    let began = std::time::Instant::now();
+    let caller = std::thread::current().id();
+    let side = usize::from(std::thread::current().name() != Some("victory-submit"));
+    let first_helper = Arc::new(AtomicU64::new(u64::MAX));
+    // The longest piece, and when the calling thread found none left.
+    let ends = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let jobs = (0..threads)
         .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
+            let (next, work, first_helper, ends) = (next.clone(), work.clone(), first_helper.clone(), ends.clone());
             Box::new(move || {
+                let mine = std::thread::current().id() == caller;
+                let (mut done, mut busy) = (0u64, 0u64);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
                         break;
                     }
+                    if !mine && done == 0 {
+                        first_helper.fetch_min(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    let piece = std::time::Instant::now();
                     work(i);
+                    let took = piece.elapsed().as_nanos() as u64;
+                    ends[0].fetch_max(took, Ordering::Relaxed);
+                    busy += took;
+                    done += 1;
                 }
+                if mine {
+                    ends[1].fetch_max(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                let stats = &WIDE_STATS[side];
+                stats[if mine { 2 } else { 3 }].fetch_add(done, Ordering::Relaxed);
+                stats[if mine { 4 } else { 5 }].fetch_add(busy, Ordering::Relaxed);
             }) as Job
         })
         .collect();
     wide(jobs);
+    let stats = &WIDE_STATS[side];
+    let all = began.elapsed().as_nanos() as u64;
+    stats[0].fetch_add(1, Ordering::Relaxed);
+    stats[1].fetch_add(n as u64, Ordering::Relaxed);
+    stats[6].fetch_add(all, Ordering::Relaxed);
+    stats[9].fetch_add(ends[0].load(Ordering::Relaxed), Ordering::Relaxed);
+    let out = ends[1].load(Ordering::Relaxed);
+    if out > 0 {
+        stats[10].fetch_add(all.saturating_sub(out), Ordering::Relaxed);
+    }
+    match first_helper.load(Ordering::Relaxed) {
+        u64::MAX => stats[8].fetch_add(1, Ordering::Relaxed),
+        first => stats[7].fetch_add(first, Ordering::Relaxed),
+    };
+}
+
+/// What [`wide_each`] did, from the submitting thread (`[0]`) and from the
+/// others (`[1]`): calls, pieces, pieces taken by the calling thread and by
+/// helpers, their own time (ns) by the calling thread and by helpers, the
+/// calls' time (ns), the time until a helper took its first piece (ns,
+/// summed over the calls where one did), calls where no helper took any;
+/// the longest piece of each call (ns, summed), and the time from when the
+/// calling thread found no piece left to the call's end (ns, summed).
+static WIDE_STATS: [[AtomicU64; 11]; 2] = [const { [const { AtomicU64::new(0) }; 11] }; 2];
+
+/// Whether a submission's refreshes take the copies' ranges whose pieces
+/// took longest last time first (`VICTORY_WIDE_LONGEST=1`; off unless
+/// asked for), so that no long piece is begun when the others are done.
+///
+/// Why: in series AS the submitting thread spent 13.1 ms a frame in
+/// [`wide_each`], 9.4 of them doing pieces itself; the rest was mostly
+/// waiting for the helpers' last pieces.
+pub(crate) fn longest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_LONGEST").is_some_and(|v| v == "1"))
+}
+
+/// What a piece of a submission's refreshes on several threads was.
+#[derive(Clone, Copy)]
+pub(crate) enum Piece {
+    /// A texture's refresh.
+    Texture = 0,
+    /// A copy's range known to hold nothing new.
+    Nothing = 2,
+    /// A copy's range brought up to date.
+    Update = 4,
+}
+
+/// The pieces of submissions' refreshes ([`Piece`]: count, then ns, at its
+/// number); in the copies' refreshes, ns asking what was written
+/// ([`crate::watch::writes`]), ns copying what was, bytes copied, ranges
+/// guarded, ns and bytes of copies made whole (not watched), askings.
+static PIECES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// A piece of `kind`, begun at `began`, is done.
+pub(crate) fn piece_done(kind: Piece, began: std::time::Instant) {
+    let at = kind as usize;
+    PIECES[at].fetch_add(1, Ordering::Relaxed);
+    PIECES[at + 1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// For the frame-rate line: how well [`wide_each`] spreads its pieces.
+pub(crate) fn wide_line(frames: f64) {
+    {
+        let p: Vec<f64> = PIECES.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if p[0] + p[2] + p[4] > 0.0 {
+            tracing::info!(
+                "pieces of refreshes per frame, all threads: {:.0} textures {:.2} ms, {:.0} copies' ranges with nothing new \
+                 {:.2} ms, {:.0} brought up to date {:.2} ms; in these and other refreshes of copies {:.0} askings {:.2} ms \
+                 ({:.0} of guarded ranges), copying what was written {:.2} ms ({:.2} MB), copies made whole {:.2} ms ({:.2} MB)",
+                p[0],
+                p[1] / 1e6,
+                p[2],
+                p[3] / 1e6,
+                p[4],
+                p[5] / 1e6,
+                p[12],
+                p[6] / 1e6,
+                p[9],
+                p[7] / 1e6,
+                p[8] / 1048576.0,
+                p[10] / 1e6,
+                p[11] / 1048576.0,
+            );
+        }
+    }
+    for (side, who) in ["the submitting thread", "other threads"].into_iter().enumerate() {
+        let s: Vec<f64> = WIDE_STATS[side].iter().map(|c| c.swap(0, Ordering::Relaxed) as f64).collect();
+        if s[0] == 0.0 {
+            continue;
+        }
+        let helped = s[0] - s[8];
+        tracing::info!(
+            "work spread over threads from {who}, per frame: {:.1} calls of {:.0} pieces, {:.0} taken by the caller and {:.0} by \
+             helpers ({} helpers kept); {:.2} ms in the calls, the pieces' own time {:.2} ms by the caller and {:.2} ms by helpers; \
+             a helper took its first piece {:.0} us after the call began ({:.1} calls a frame none did); the longest piece of \
+             each call {:.2} ms summed, the caller waited {:.2} ms after it found no piece left (VICTORY_WIDE_LONGEST {})",
+            s[0] / frames,
+            s[1] / frames,
+            s[2] / frames,
+            s[3] / frames,
+            wide_threads(),
+            s[6] / 1e6 / frames,
+            s[4] / 1e6 / frames,
+            s[5] / 1e6 / frames,
+            if helped > 0.0 { s[7] / 1e3 / helped } else { 0.0 },
+            s[8] / frames,
+            s[9] / 1e6 / frames,
+            s[10] / 1e6 / frames,
+            if longest_first() { "on" } else { "off" },
+        );
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2315,7 +2551,7 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_avx2(title, held) };
     }
@@ -3170,6 +3406,7 @@ impl Shadow {
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
+            cost: Default::default(),
             width: Default::default(),
             buffer,
             data,
@@ -3994,11 +4231,19 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            PIECES[6].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PIECES[12].fetch_add(1, Ordering::Relaxed);
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let copying = std::time::Instant::now();
                 let copied = self.copy_stale(from, to, now, &written);
+                PIECES[7].fetch_add(copying.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                PIECES[8].fetch_add(copied as u64, Ordering::Relaxed);
+                PIECES[9].fetch_add(u64::from(guarded), Ordering::Relaxed);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4012,9 +4257,10 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
+        PIECES[10].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PIECES[11].fetch_add((to - from) as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -4965,7 +5211,7 @@ mod land_tests {
             });
             let mut now = vec![0u8; LEN];
             for round in 1..200u32 {
-                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                for block in (0..BLOCKS).filter(|b| !(*b as u32 * 5 + round).is_multiple_of(3)) {
                     for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
                         now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
                     }

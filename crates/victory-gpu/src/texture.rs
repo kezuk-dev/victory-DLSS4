@@ -110,11 +110,50 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The frame (plus one) the texture was last hashed with the guard
+    /// having seen no write, hot or on its turn ([`hash_once_a_frame`]); 0:
+    /// never.
+    looked: u64,
+}
+
+/// Whether a guarded texture that the guard saw no write to is hashed (hot,
+/// or on its turn) once a frame at most, not at every check
+/// (`VICTORY_TEXTURE_HASH_ONCE=0`: at every check, as before).
+///
+/// A texture is checked again by every submission of a frame that samples it
+/// after a step that writes title memory, and a new one is hot for its first
+/// 64 frames: in the heaviest shots of the opening some 200 hot textures a
+/// frame were read and hashed whole, 130 to 175 MB and 40 to 50 ms a frame
+/// of the refreshing threads, for no write the guard saw (run W3). A write
+/// through another view of the pages between two submissions of one frame
+/// shows at the next frame's first check; a write the guard sees is looked
+/// at at every check, as before.
+fn hash_once_a_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HASH_ONCE").is_none_or(|v| v != "0"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
+
+/// Frames a guarded texture is hashed at every check from its first check
+/// (`VICTORY_TEXTURE_HOT_START=<frames>`; [`HOT_FRAMES`] unless given). After
+/// the hash found a change the guard did not see it is [`HOT_FRAMES`].
+///
+/// Every texture new to the heaviest shots of the opening was hot for its
+/// first 64 frames, six seconds there: 84 to 87 read and hashed whole a
+/// frame, 30 to 35 ms a frame of the refreshing threads, with no write seen
+/// (run G3). At 16 frames they were 4 a frame and 7.7 ms, and the frame rate
+/// no better: 22.0 and 22.4 at the median against 22.9 at 64, 41 and 47
+/// seconds under 20 against 39, in the order 16, 64, 16 (runs H1-H3); the
+/// heaviest shots 11.3 and 11.4 against 10.6. Left at 64.
+fn hot_start() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HOT_START").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(HOT_FRAMES).max(1)
+    })
+}
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
@@ -750,6 +789,93 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(u128);
 
+/// Why a texture's refresh did what it did ([`TEX_WHY`]).
+#[derive(Clone, Copy)]
+enum TexWhy {
+    Checked = 0,
+    /// Nothing to do: unwritten, not its turn, not hot (or made for one upload).
+    Passed,
+    /// Write-watched memory that was written: detiled.
+    Watched,
+    /// Guarded memory: hashed because the guard saw a write (or a bake asks).
+    Written,
+    /// Guarded, unwritten: hashed on its turn (one frame in eight).
+    Turn,
+    /// Guarded, unwritten: hashed because it is hot (new, or caught changing).
+    Hot,
+    /// Neither watched nor guarded: hashed at every check.
+    Unguarded,
+    /// Partly mapped: read again.
+    Partly,
+    /// Partly mapped: not read again yet (30 frames).
+    PartlyLater,
+}
+
+/// Since the last frame line: texture refreshes by [`TexWhy`]; then hashes
+/// in refreshes, their bytes and ns; detilings, their bytes and ns.
+static TEX_WHY: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+
+fn tex_count(why: TexWhy) {
+    TEX_WHY[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`digest`], counted in [`TEX_WHY`].
+fn counted_digest(bytes: &[u8]) -> Digest {
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = std::time::Instant::now();
+    let d = digest(bytes);
+    TEX_WHY[9].fetch_add(1, Relaxed);
+    TEX_WHY[10].fetch_add(bytes.len() as u64, Relaxed);
+    TEX_WHY[11].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    d
+}
+
+/// A detiling, counted in [`TEX_WHY`] when dropped.
+struct Detiling(std::time::Instant, usize);
+
+impl Detiling {
+    fn begin(bytes: usize) -> Detiling {
+        Detiling(std::time::Instant::now(), bytes)
+    }
+}
+
+impl Drop for Detiling {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        TEX_WHY[12].fetch_add(1, Relaxed);
+        TEX_WHY[13].fetch_add(self.1 as u64, Relaxed);
+        TEX_WHY[14].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+/// For the frame-rate line: why textures were read, hashed and detiled.
+pub(crate) fn why_line(frames: f64) {
+    let t: Vec<f64> = TEX_WHY.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if t[0] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "texture refreshes per frame by what they did: {:.0} checked, {:.0} nothing to do, {:.0} written write-watched; \
+         guarded and hashed: {:.0} written, {:.0} on their turn, {:.0} hot; {:.0} neither watched nor guarded; partly mapped \
+         {:.0} read again, {:.0} not yet; {:.0} hashes {:.1} MB {:.2} ms; {:.0} detilings {:.1} MB {:.2} ms",
+        t[0],
+        t[1],
+        t[2],
+        t[3],
+        t[4],
+        t[5],
+        t[6],
+        t[7],
+        t[8],
+        t[9],
+        t[10] / 1048576.0,
+        t[11] / 1e6,
+        t[12],
+        t[13] / 1048576.0,
+        t[14] / 1e6,
+    );
+}
+
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
@@ -1030,6 +1156,11 @@ impl PreludeUpload {
 
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
+    /// The subresources [`PreludeUpload::record`] copies.
+    pub(crate) fn subresources(&self) -> usize {
+        self.staging.footprints.len()
+    }
+
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
         // The staging buffer lives as long as `self.staging`, which the
@@ -1446,13 +1577,17 @@ impl Staging {
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
+        tex_count(TexWhy::Checked);
         if alone && !exact && last.hash.is_some() {
+            tex_count(TexWhy::Passed);
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                tex_count(TexWhy::Passed);
                 return 0;
             }
+            tex_count(TexWhy::Watched);
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
@@ -1491,13 +1626,28 @@ impl Staging {
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = frame + hot_start();
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            // Hashed blind once this frame already ([`hash_once_a_frame`]).
+            let looked = hash_once_a_frame() && last.looked == frame + 1;
+            if !exact && unwritten && (!turn && !hot || looked) {
+                tex_count(TexWhy::Passed);
                 return 0;
             }
+            if !exact && unwritten {
+                last.looked = frame + 1;
+            }
+            tex_count(if exact || !unwritten {
+                TexWhy::Written
+            } else if turn {
+                TexWhy::Turn
+            } else {
+                TexWhy::Hot
+            });
             blind = unwritten;
+        } else {
+            tex_count(TexWhy::Unguarded);
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1547,14 +1697,16 @@ impl Staging {
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
             if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+                tex_count(TexWhy::PartlyLater);
                 return 0;
             }
+            tex_count(TexWhy::Partly);
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
+                let hash = counted_digest(read);
                 if last.hash == Some(hash) {
                     return false;
                 }
@@ -1580,7 +1732,7 @@ impl Staging {
         // view becomes one of those before the read in place below is done.)
         if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
             return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
+                let hash = counted_digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -1597,7 +1749,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = digest(tiled);
+        let hash = counted_digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -1624,7 +1776,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
+            let hash = counted_digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
@@ -1657,7 +1809,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
+            let hash = counted_digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
@@ -1692,7 +1844,7 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
-                last.hash = Some(digest(read));
+                last.hash = Some(counted_digest(read));
                 self.detile(read);
             }
             got
@@ -1711,6 +1863,7 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        let _timed = Detiling::begin(tiled.len());
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2570,7 +2723,7 @@ mod allocation_costs {
                 seen.push(digest(&bytes));
             }
         }
-        let text: Vec<u8> = (0..400u32).map(|i| (i * 37 >> 2) as u8).collect();
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
         for at in 0..399 {
             let mut bytes = text.clone();
             bytes.swap(at, at + 1);

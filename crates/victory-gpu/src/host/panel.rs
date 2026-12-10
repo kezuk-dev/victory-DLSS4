@@ -20,6 +20,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
+use super::hud::{self, Align, Canvas, Face, Fonts, Hud, Slot, font, theme};
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
@@ -30,7 +31,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
+const LINES: u32 = 12;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -185,6 +186,14 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
         format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
+        match super::power::latest() {
+            Some(p) => format!("GPU POWER {:.0}/{:.0} W {:.0} PCT  LOAD {}", p.watts, p.limit, p.share(), p.load),
+            None => "GPU POWER UNKNOWN".to_owned(),
+        },
+        match super::power::latest() {
+            Some(p) => format!("GPU {} MHZ  BUS {:.1} GB/S  {}", p.graphics_mhz, p.pcie_rx / 1e3, super::power::reasons_short(p.reasons)),
+            None => String::new(),
+        },
         if cfg!(feature = "diagnostics") {
             format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
         } else {
@@ -195,6 +204,78 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         format!("THIS PANEL {:.0} US A FRAME", cost),
     ]
+}
+
+/// The numbers of [`text`] as (what, how much), in French, for the pause menu's look.
+fn rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<(String, String)> {
+    use super::menu::fr;
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let (working, private) = process_memory();
+    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let idle = (c[1] / 1e3).min(ms);
+    let fps = 1e3 / ms.max(0.001);
+    let per = crate::streamline::shown_per_frame();
+    let mut out = vec![
+        ("Images par seconde".to_owned(), format!("{}  ({} ms, pire {} ms)", fr(fps, 1), fr(ms, 1), fr(worst, 0))),
+        (
+            "Génération d'images".to_owned(),
+            if per > 1 { format!("{per}x · {} affichées", fr(fps * f64::from(per), 1)) } else { "coupée".to_owned() },
+        ),
+        ("Dessins par image".to_owned(), format!("{}  (abandonnés {})", fr(c[10], 0), fr(c[8], 0))),
+        ("Thread de soumission".to_owned(), format!("{} ms · attend la carte {}", fr(c[0] / 1e3, 1), fr(c[3] / 1e3, 1))),
+        ("Carte graphique".to_owned(), format!("{} ms · inactive derrière nous {}", fr(ms - idle, 1), fr(c[2] / 1e3, 1))),
+    ];
+    match super::power::latest() {
+        Some(p) => {
+            out.push((
+                "Consommation carte".to_owned(),
+                format!("{} / {} W · {} % · {} °C", fr(p.watts, 0), fr(p.limit, 0), fr(p.share(), 0), p.celsius),
+            ));
+            out.push(("Charge carte".to_owned(), format!("calcul {} % · mémoire {} % · P{}", p.load, p.memory_load, p.pstate)));
+            out.push(("Fréquence carte".to_owned(), format!("{} MHz · mémoire {} MHz", p.graphics_mhz, p.memory_mhz)));
+            out.push((
+                "Bus PCIe".to_owned(),
+                format!("{} Go/s vers la carte · {} retour", fr(p.pcie_rx / 1e3, 1), fr(p.pcie_tx / 1e3, 1)),
+            ));
+            out.push(("Fréquences bridées par".to_owned(), super::power::reasons_fr(p.reasons)));
+        }
+        None => out.push(("Consommation carte".to_owned(), "inconnue (pas de carte NVIDIA lue)".to_owned())),
+    }
+    out.extend([
+        ("Recopies en retour".to_owned(), format!("{} ms", fr(c[5] / 1e3, 1))),
+        ("Envoyé à la carte".to_owned(), format!("{} Mo · textures {} · retour {}", fr(c[7] / 1e6, 0), fr(c[4] / 1e6, 0), fr(c[6] / 1e6, 0))),
+        ("Mémoire".to_owned(), format!("{} Go · en mémoire vive {}", fr(gb(private), 1), fr(gb(working), 1))),
+        ("Mémoire vidéo".to_owned(), format!("{} / {} Go · partagée {}", fr(gb(used), 1), fr(gb(budget), 1), fr(gb(shared), 1))),
+        ("Ce panneau".to_owned(), format!("{} µs par image", fr(cost, 0))),
+    ]);
+    if cfg!(feature = "diagnostics") {
+        let at = out.iter().position(|(what, _)| what == "Recopies en retour").unwrap_or(out.len());
+        out.insert(at, ("Enregistrement".to_owned(), format!("{} ms", fr(c[9] / 1e6, 0))));
+    }
+    out
+}
+
+/// The panel as a card in the pause menu's look.
+fn card(fonts: &mut Fonts, k: f32, rows: &[(String, String)]) -> Canvas {
+    let row = 30.0 * k;
+    let (w, h) = (600.0 * k, 78.0 * k + row * rows.len() as f32 + 14.0 * k);
+    let mut c = Canvas::new(w as u32, h as u32);
+    c.rect(0.0, 0.0, w, h, 10.0 * k, theme::PANEL.alpha(0.94));
+    c.rect(0.0, 0.0, 5.0 * k, h, 2.5 * k, theme::ACCENT);
+    c.text(fonts, 24.0 * k, 16.0 * k, "STATISTIQUES", font(Face::Narrow, 30.0 * k, 400), theme::TEXT, Align::Left);
+    c.text(fonts, w - 22.0 * k, 24.0 * k, "F3", font(Face::Narrow, 20.0 * k, 400), theme::DIM, Align::Right);
+    c.rect(24.0 * k, 56.0 * k, 48.0 * k, 3.0 * k, 1.5 * k, theme::ACCENT);
+    let what = font(Face::Ui, 17.0 * k, 400);
+    let much = font(Face::Ui, 17.0 * k, 600);
+    let mut y = 72.0 * k;
+    for (a, b) in rows {
+        let (_, th) = fonts.measure(a, what);
+        let mid = y + row / 2.0;
+        c.text(fonts, 24.0 * k, mid - th / 2.0, a, what, theme::DIM, Align::Left);
+        c.text(fonts, w - 22.0 * k, mid - th / 2.0, b, much, theme::TEXT, Align::Right);
+        y += row;
+    }
+    c
 }
 
 /// The buffers of a box that size and format.
@@ -263,6 +344,9 @@ pub(super) struct Panel {
     cost: Duration,
     before: Counters,
     lines: Vec<String>,
+    /// The same numbers as (what, how much), for the pause menu's look, and whether they changed since drawn so.
+    rows: Vec<(String, String)>,
+    fancy_changed: bool,
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
@@ -279,6 +363,8 @@ impl Panel {
             cost: Duration::ZERO,
             before: Counters::default(),
             lines: Vec::new(),
+            rows: Vec::new(),
+            fancy_changed: false,
             changed: false,
             buffers: None,
             failed: false,
@@ -314,10 +400,30 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        self.lines = text(&c, ms, self.worst, cost, host);
+        self.rows = rows(&c, ms, self.worst, cost, host);
+        self.fancy_changed = true;
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
+    }
+
+    /// Puts the panel on the picture this frame, in the pause menu's look ([`super::hud`]); not while
+    /// one of our menus is open (they take that side).
+    pub(super) fn paint(&mut self, hud: &mut Hud, host: &Host, height: u32) {
+        if !shown().load(Ordering::Relaxed) || self.rows.is_empty() || crate::overlay_has_input() {
+            return;
+        }
+        let began = Instant::now();
+        let k = hud::scale(height);
+        let at = ((14.0 * k) as i32, (14.0 * k) as i32);
+        if std::mem::take(&mut self.fancy_changed) || !hud.keep(Slot::Panel, at) {
+            let Some(fonts) = hud.fonts.as_mut() else { return };
+            let picture = card(fonts, k, &self.rows);
+            hud.put(host, Slot::Panel, &picture, at);
+        }
+        self.cost += began.elapsed();
     }
 
     /// Records the copy of the box onto `back`, a buffer of the swap chain of
@@ -394,6 +500,27 @@ impl Panel {
         }
         self.cost += began.elapsed();
     }
+}
+
+/// The panel with numbers of a heavy scene, for the pictures of `keys_menu`'s preview test.
+#[cfg(test)]
+pub(super) fn preview(fonts: &mut Fonts, k: f32) -> Canvas {
+    let rows: Vec<(String, String)> = [
+        ("Images par seconde", "21,7  (46,1 ms, pire 96 ms)"),
+        ("Génération d'images", "2x · 43,4 affichées"),
+        ("Dessins par image", "5 214  (abandonnés 0)"),
+        ("Thread de soumission", "38,2 ms · attend la carte 3,1"),
+        ("Carte graphique", "40,1 ms · inactive derrière nous 2,7"),
+        ("Recopies en retour", "1,2 ms"),
+        ("Envoyé à la carte", "12 Mo · textures 30 · retour 4"),
+        ("Mémoire", "9,8 Go · en mémoire vive 7,1"),
+        ("Mémoire vidéo", "6,9 / 7,0 Go · partagée 0,3"),
+        ("Ce panneau", "42 µs par image"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+    .collect();
+    card(fonts, k, &rows)
 }
 
 #[cfg(test)]

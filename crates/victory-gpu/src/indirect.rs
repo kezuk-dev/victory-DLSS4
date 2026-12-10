@@ -305,8 +305,6 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    #[cfg(feature = "diagnostics")]
-    let batched = source == batch::SOURCE;
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -442,6 +440,7 @@ fn clamp_into(
     let before = list.indirect_state(dst);
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
+        list.work(true, true);
         list.indirect_readable(dst);
     }
     recorded
@@ -604,6 +603,7 @@ pub(crate) fn open_batch(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    list.work(true, true);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -3419,6 +3419,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
 /// The benchmark of the clamp and its barriers (ignored by default).
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod mesh_cost;
 
 /// What one small draw costs this card, bare and with one thing changed
 /// between every two draws: a measurement, not a check (it asserts only
@@ -3452,12 +3454,13 @@ mod bare_cost {
     /// and two pixel programs that read one texel of a texture through a
     /// table, so that the view heap set is in use.
     const DRAW: &str = r#"
-#define RS "DescriptorTable(SRV(t0))"
+#define RS "DescriptorTable(SRV(t0)), CBV(b0)"
 Texture2D<float4> image : register(t0);
+cbuffer Shift : register(b0) { float shift; };
 [RootSignature(RS)]
 float4 corner(uint i : SV_VertexID) : SV_Position {
     float2 p = float2((i << 1) & 2, i & 2);
-    return float4(p * 0.02 - 0.01, 0.5, 1.0);
+    return float4(p * 0.02 - 0.01 + shift, 0.5, 1.0);
 }
 [RootSignature(RS)]
 float4 first(float4 at : SV_Position) : SV_Target {
@@ -3508,6 +3511,16 @@ void work() {
         /// The same records in one indirect execution of them all
         /// (`super::merge`'s joining).
         Joined,
+        /// Another table of the same heap, then an indirect execution of
+        /// one record (the title rebinding a table between executions).
+        TableIndirect,
+        /// Another root view (a constant buffer's address), then an
+        /// indirect execution of one record.
+        ViewIndirect,
+        /// One indirect execution of all the records, each setting its
+        /// root view then drawing (a signature with a view per record):
+        /// what [`Between::ViewIndirect`]'s executions would be joined.
+        ViewJoined,
     }
 
     struct Rig {
@@ -3530,7 +3543,7 @@ void work() {
         heap_pairs: [[Option<ID3D12DescriptorHeap>; 2]; 2],
         tables: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
         targets: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
+        _depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
         depth_tested: D3D12_CPU_DESCRIPTOR_HANDLE,
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
@@ -3538,8 +3551,19 @@ void work() {
         /// bytes apart, and a draw signature of that stride.
         records: ID3D12Resource,
         signature: ID3D12CommandSignature,
+        /// Two tables of the first view heap, the same view each.
+        table_pair: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
+        /// Two constant buffers' addresses (both a shift of 0).
+        views: [u64; 2],
+        /// [`DRAWS`] records of a view and a draw ([`VIEW_STEP`] bytes
+        /// apart), and the signature that reads them.
+        view_records: ID3D12Resource,
+        view_signature: ID3D12CommandSignature,
         card: String,
     }
+
+    /// Bytes from one record of a view and a draw to the next.
+    const VIEW_STEP: u32 = 32;
 
     fn texture(
         device: &ID3D12Device,
@@ -3797,6 +3821,63 @@ void work() {
                     )
                     .ok()?;
                 let signature = signature?;
+
+                // Two constant buffers of a zero shift, and records that set
+                // one of them as the root view (parameter 1) and draw.
+                let shifts = buffer(
+                    &device,
+                    512,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let mut data = std::ptr::null_mut();
+                shifts.Map(0, None, Some(&mut data)).ok()?;
+                std::ptr::write_bytes(data.cast::<u8>(), 0, 512);
+                shifts.Unmap(0, None);
+                let views = [shifts.GetGPUVirtualAddress(), shifts.GetGPUVirtualAddress() + 256];
+                let view_records = buffer(
+                    &device,
+                    u64::from(DRAWS) * u64::from(VIEW_STEP),
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                view_records.Map(0, None, Some(&mut data)).ok()?;
+                for i in 0..DRAWS as usize {
+                    let record = data.cast::<u8>().add(i * VIEW_STEP as usize);
+                    record.cast::<u64>().write_unaligned(views[i % 2]);
+                    for (w, word) in [3u32, 1, 0, 0].into_iter().enumerate() {
+                        record.add(8 + w * 4).cast::<u32>().write_unaligned(word);
+                    }
+                }
+                view_records.Unmap(0, None);
+                let view_arguments = [
+                    D3D12_INDIRECT_ARGUMENT_DESC {
+                        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+                        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                            ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 { RootParameterIndex: 1 },
+                        },
+                    },
+                    D3D12_INDIRECT_ARGUMENT_DESC {
+                        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+                        ..Default::default()
+                    },
+                ];
+                let mut view_signature: Option<ID3D12CommandSignature> = None;
+                device
+                    .CreateCommandSignature(
+                        &D3D12_COMMAND_SIGNATURE_DESC {
+                            ByteStride: VIEW_STEP,
+                            NumArgumentDescs: view_arguments.len() as u32,
+                            pArgumentDescs: view_arguments.as_ptr(),
+                            NodeMask: 0,
+                        },
+                        &root,
+                        &mut view_signature,
+                    )
+                    .ok()?;
+                let view_signature = view_signature?;
                 let mut stamps: Option<ID3D12QueryHeap> = None;
                 device
                     .CreateQueryHeap(
@@ -3833,8 +3914,10 @@ void work() {
 
                 // Two pairs of shader-visible heaps: views (one view of the
                 // small texture each) and samplers (none used).
+                // (The first view heap has a second view of it, for two
+                // tables of one heap.)
                 let view_heaps = [
-                    heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true),
+                    heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, true),
                     heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true),
                 ];
                 let sampler_heaps = [
@@ -3844,10 +3927,16 @@ void work() {
                 for views in &view_heaps {
                     device.CreateShaderResourceView(&image, None, views.GetCPUDescriptorHandleForHeapStart());
                 }
+                let view_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                let mut second = view_heaps[0].GetCPUDescriptorHandleForHeapStart();
+                second.ptr += view_step as usize;
+                device.CreateShaderResourceView(&image, None, second);
                 let tables = [
                     view_heaps[0].GetGPUDescriptorHandleForHeapStart(),
                     view_heaps[1].GetGPUDescriptorHandleForHeapStart(),
                 ];
+                let mut table_pair = [tables[0]; 2];
+                table_pair[1].ptr += u64::from(view_step);
                 let heap_pairs = [
                     [Some(view_heaps[0].clone()), Some(sampler_heaps[0].clone())],
                     [Some(view_heaps[1].clone()), Some(sampler_heaps[1].clone())],
@@ -3872,17 +3961,21 @@ void work() {
                     words,
                     other,
                     depth,
-                    _kept: vec![first_target, second_target, image],
+                    _kept: vec![first_target, second_target, image, shifts],
                     _target_heaps: [rtvs, dsvs],
                     heap_pairs,
                     tables,
                     targets,
-                    depth_written,
+                    _depth_written: depth_written,
                     depth_tested,
                     stamps,
                     back,
                     records,
                     signature,
+                    table_pair,
+                    views,
+                    view_records,
+                    view_signature,
                     card,
                 };
                 rig.finish();
@@ -3910,13 +4003,18 @@ void work() {
 
         /// What every list starts with: a new list has nothing set.
         fn begin(&self) {
-            let l = &self.list;
+            self.begin_on(&self.list);
+        }
+
+        /// [`Rig::begin`] on list `l`.
+        fn begin_on(&self, l: &ID3D12GraphicsCommandList) {
             // SAFETY: an open list and live objects and views.
             unsafe {
                 l.SetDescriptorHeaps(&self.heap_pairs[0]);
                 l.SetGraphicsRootSignature(&self.root);
                 l.SetPipelineState(&self.pipelines[0]);
                 l.SetGraphicsRootDescriptorTable(0, self.tables[0]);
+                l.SetGraphicsRootConstantBufferView(1, self.views[0]);
                 l.OMSetRenderTargets(1, Some(&self.targets[0]), false, Some(&self.depth_tested));
                 l.RSSetViewports(&[D3D12_VIEWPORT {
                     TopLeftX: 0.0,
@@ -3934,6 +4032,54 @@ void work() {
                 }]);
                 // A triangle list.
                 l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            }
+        }
+
+        /// [`DRAWS`] draws with nothing between, in `lists` lists of their
+        /// own (made for this, on an allocator of their own) sent in ONE
+        /// call to the queue: the microseconds a draw took on the card.
+        /// What [`Rig::batch`]'s lists run one by one cost when the layer
+        /// sends a submission's lists together.
+        fn batch_one_call(&mut self, lists: u32) -> f64 {
+            // SAFETY: plain object creation; each list is recorded, closed
+            // and run once, and the allocator outlives the card's work
+            // (waited for below); the stamps as in `batch`.
+            unsafe {
+                let device: ID3D12Device = {
+                    let mut d: Option<ID3D12Device> = None;
+                    self.queue.GetDevice(&mut d).unwrap();
+                    d.unwrap()
+                };
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let mut made: Vec<ID3D12GraphicsCommandList> = Vec::with_capacity(lists as usize);
+                for part in 0..lists {
+                    let l: ID3D12GraphicsCommandList =
+                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                    if part == 0 {
+                        l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    }
+                    self.begin_on(&l);
+                    for _ in 0..DRAWS / lists {
+                        l.DrawInstanced(3, 1, 0, 0);
+                    }
+                    if part + 1 == lists {
+                        l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        l.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0);
+                    }
+                    l.Close().unwrap();
+                    made.push(l);
+                }
+                let all: Vec<Option<ID3D12CommandList>> = made.iter().map(|l| Some(l.cast().unwrap())).collect();
+                self.queue.ExecuteCommandLists(&all);
+                self.finish();
+                let mut data = std::ptr::null_mut();
+                let range = D3D12_RANGE { Begin: 0, End: 16 };
+                self.back.Map(0, Some(&range), Some(&mut data)).unwrap();
+                let stamps = std::slice::from_raw_parts(data.cast::<u64>(), 2).to_vec();
+                self.back.Unmap(0, None);
+                let ticks = stamps[1].saturating_sub(stamps[0]);
+                let frequency = self.queue.GetTimestampFrequency().unwrap_or(1).max(1);
+                ticks as f64 * 1e6 / frequency as f64 / f64::from(DRAWS)
             }
         }
 
@@ -3996,20 +4142,25 @@ void work() {
                                 }
                                 l.SetPipelineState(&self.pipelines[0]);
                             }
-                            Between::Indirect | Between::Joined => {}
+                            Between::TableIndirect => l.SetGraphicsRootDescriptorTable(0, self.table_pair[odd]),
+                            Between::ViewIndirect => l.SetGraphicsRootConstantBufferView(1, self.views[odd]),
+                            Between::Indirect | Between::Joined | Between::ViewJoined => {}
                         }
                         match between {
-                            Between::Indirect => {
+                            Between::Indirect | Between::TableIndirect | Between::ViewIndirect => {
                                 let at = u64::from(drawn % DRAWS) * u64::from(super::batch::SLOT);
                                 l.ExecuteIndirect(&self.signature, 1, &self.records, at, None, 0);
                             }
-                            Between::Joined => {}
+                            Between::Joined | Between::ViewJoined => {}
                             _ => l.DrawInstanced(3, 1, 0, 0),
                         }
                         drawn += 1;
                     }
                     if between == Between::Joined {
                         l.ExecuteIndirect(&self.signature, DRAWS / lists, &self.records, 0, None, 0);
+                    }
+                    if between == Between::ViewJoined {
+                        l.ExecuteIndirect(&self.view_signature, DRAWS / lists, &self.view_records, 0, None, 0);
                     }
                     if part + 1 < lists {
                         // The next list of the batch: this one is sent on
@@ -4066,6 +4217,9 @@ void work() {
             ("(i) the same pass between two waits for earlier shader writes", Between::ComputeWithWaits, 1),
             ("(j) nothing changes, each draw an indirect execution of one record", Between::Indirect, 1),
             ("(k) the same records in one indirect execution of them all", Between::Joined, 1),
+            ("(l) another table of the same heap, then an indirect execution of one record", Between::TableIndirect, 1),
+            ("(m) another root view, then an indirect execution of one record", Between::ViewIndirect, 1),
+            ("(n) one indirect execution of them all, a root view set by each record", Between::ViewJoined, 1),
         ];
         let mut least = Vec::new();
         for (name, between, lists) in variants {
@@ -4076,6 +4230,22 @@ void work() {
                 runs[0].0, runs[0].0, runs[1].0, runs[2].0, runs[0].1
             );
             least.push(runs[0].0);
+        }
+        // Lists sent together: what a list boundary costs the card when a
+        // submission's lists go in one call (the layer joins up to
+        // `VICTORY_JOIN_LISTS` of them), against (g)'s one call a list.
+        for lists in [100u32, 300] {
+            let mut runs: Vec<f64> = (0..3).map(|_| rig.batch_one_call(lists)).collect();
+            runs.sort_by(f64::total_cmp);
+            eprintln!(
+                "(o) nothing changes, in {lists} lists sent in one call: {:.2} microseconds a draw on the card (the three: {:.2}, {:.2}, {:.2}); \
+                 {:.1} microseconds a list",
+                runs[0],
+                runs[0],
+                runs[1],
+                runs[2],
+                (runs[0] - least[0]) * f64::from(DRAWS) / f64::from(lists)
+            );
         }
         assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
     }

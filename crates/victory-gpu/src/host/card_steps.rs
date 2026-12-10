@@ -120,8 +120,8 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
-    /// A buffer the card can write, filled from its beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer the card can write, filled from this byte on.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -205,6 +205,63 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
             _ => false,
         })
     })
+}
+
+/// Diagnostics: names the step of `runs` that [`copied_read`] found, for
+/// the wait that comes next (the refresh's or read's address and bytes,
+/// the copy's destination as the range); the first 40 also in full, with
+/// both host copies' spans.
+#[cfg(feature = "diagnostics")]
+pub(super) fn blame_copied_read(copies: &[Writer], runs: &[&HostList]) {
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut ranges: Vec<(usize, usize)> = copies.iter().map(|w| (w.from, w.to)).collect();
+    ranges.sort_unstable();
+    for list in runs {
+        for step in &list.deferred().copies {
+            let (kind, at, len, w, refreshed) = match step {
+                Step::Refresh(shadow, at, len) => {
+                    let Some(w) = copies
+                        .iter()
+                        .find(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
+                    else {
+                        continue;
+                    };
+                    let kind = if w.shadow.is_some() {
+                        "a refresh of another host copy of what a copy done on the card wrote"
+                    } else {
+                        "a refresh of what a copy done on the card wrote, landing without a host copy"
+                    };
+                    (kind, *at, *len, w, Some(shadow.span()))
+                }
+                Step::Host(_, (from, to)) => {
+                    let Some(w) = copies.iter().find(|w| w.from < *to && *from < w.to) else {
+                        continue;
+                    };
+                    ("a step of ours reading what a copy done on the card wrote", *from, *to - *from, w, None)
+                }
+                Step::Plane((at, len), _) => {
+                    let Some(w) = copies.iter().find(|w| w.from < at.saturating_add(*len) && *at < w.to) else {
+                        continue;
+                    };
+                    ("a movie plane over what a copy done on the card wrote", *at, *len, w, None)
+                }
+                _ => continue,
+            };
+            blame(kind, &ranges, at, len);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 40 {
+                tracing::info!(
+                    "copied read: {kind} at {at:#x}+{len:#x}; the card's copy wrote {:#x}..{:#x} through {:?}; the refreshed host \
+                     copy spans {:?}; {} copies in the air",
+                    w.from,
+                    w.to,
+                    w.shadow.as_ref().map(|s| s.span()),
+                    refreshed,
+                    copies.len(),
+                );
+            }
+            return;
+        }
+    }
 }
 
 /// What a step of a submission does to title memory, as the plan sees it.
@@ -418,8 +475,10 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
-    for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+    let forwards = super::place::forwarded_runs(runs);
+    for (list, forwarded) in runs.iter().zip(&forwards) {
+        let deferred = list.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -427,12 +486,17 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
+                Step::Fill(_, src, len, to) => {
+                    // (A fill forwarded reads the source of the copy at its
+                    // place before it, `place::forwarded`.)
+                    let src = super::place::forwarded_at(forwarded, i).unwrap_or(*src);
+                    Does::Fill {
+                        src,
+                        len: *len,
+                        asked: read_blocked(written, src, *len),
+                        to: to.is_some(),
+                    }
+                }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
                     Does::Read {
@@ -533,8 +597,8 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
-    /// A buffer's beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer, from a byte on.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -612,8 +676,14 @@ unsafe impl Send for Own {}
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
 /// Since the last frame-rate line: fills and copies done on the card, their
-/// bytes, and submissions that waited instead, refused by a check.
-static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// bytes, and submissions that waited instead, refused by a check; then
+/// submissions with flights in the air, and those of them that read what
+/// the flights write.
+static DONE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Since the last frame-rate line: why submissions were refused, and how
+/// many times each.
+static WHY_REFUSED: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -661,6 +731,7 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let mut split = std::time::Instant::now();
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -668,16 +739,33 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
+        DONE[4].fetch_add(1, Ordering::Relaxed);
+        let blocked = blocked_by(&written, runs, false);
+        if blocked.is_some() {
+            DONE[5].fetch_add(1, Ordering::Relaxed);
+        }
+        let read = blocked.is_some() && copied_read(&copies, runs);
+        card_split(6, &mut split);
+        blocked?;
+        let taken = if read {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, split)
         };
         match taken {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                if why == BEHIND_PLACED {
+                    explain_behind(&written, runs);
+                }
+                {
+                    let mut why_counted = WHY_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    match why_counted.iter_mut().find(|(w, _)| *w == why) {
+                        Some((_, n)) => *n += 1,
+                        None => why_counted.push((why, 1)),
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 refused(why);
                 let _ = why;
@@ -686,10 +774,12 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], mut split: std::time::Instant) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let chosen = plan(&does, stage(), placed_order(), &mut None);
+        card_split(7, &mut split);
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -768,7 +858,7 @@ impl Host {
                 }
                 _ => match fill_to(runs, steps[i]) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                    Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
                     None => continue,
                 },
             };
@@ -781,6 +871,7 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
+        card_split(8, &mut split);
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
@@ -811,6 +902,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
+        card_split(9, &mut split);
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         for level in 0..=levels {
             let mut reads = Vec::new();
@@ -824,7 +916,7 @@ impl Host {
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                    To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
                     To::Slot(..) => {}
                 }
             }
@@ -834,6 +926,7 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
+        card_split(10, &mut split);
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
@@ -855,6 +948,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        card_split(11, &mut split);
+        CARD_SPLIT[12].fetch_add(1, Ordering::Relaxed);
         Ok(Some(Taken {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
@@ -876,6 +971,49 @@ impl Host {
     }
 }
 
+/// For the log, the first 40 times a submission is refused for
+/// [`BEHIND_PLACED`]: the copy at its place, the first step behind it taken
+/// to the card that is in its way, where each stands, and what flights
+/// write over that step's bytes. (Why kept scratch chunks made these
+/// refusals 30 times as many, runs M10 and M11.)
+fn explain_behind(written: &[(usize, usize)], runs: &[&HostList]) {
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if TOLD.fetch_add(1, Ordering::Relaxed) >= 40 {
+        return;
+    }
+    let (does, steps) = does_of(written, runs);
+    let mut behind = None;
+    let _ = plan(&does, stage(), true, &mut behind);
+    let list_of = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
+    let over = |(from, to): (usize, usize)| -> Vec<String> {
+        written.iter().filter(|w| w.0 < to && from < w.1).take(3).map(|w| format!("{:#x}..{:#x}", w.0, w.1)).collect()
+    };
+    let placed = does.iter().position(|d| matches!(d, Does::Placed { .. }));
+    match behind {
+        Some((p, i)) => {
+            let ranges = reads_writes(&does[i]);
+            tracing::info!(
+                lists = runs.len(),
+                steps = does.len(),
+                placed = ?does[p],
+                placed_at = ?(list_of(p), steps[p].1),
+                behind = ?does[i],
+                behind_at = ?(list_of(i), steps[i].1),
+                written_over_its_reads = ?ranges.map(|(r, _)| over(r)),
+                written_over_the_placed = ?over(match does[p] { Does::Placed { dst, len, .. } => (dst, dst + len), _ => (0, 0) }),
+                "card steps refused: a copy at its place in a list, and a step behind it"
+            );
+        }
+        None => tracing::info!(
+            lists = runs.len(),
+            steps = does.len(),
+            placed = ?placed.map(|p| does[p]),
+            placed_at = ?placed.map(|p| (list_of(p), steps[p].1)),
+            "card steps refused: a copy at its place in a list, and steps ahead of it"
+        ),
+    }
+}
+
 /// Diagnostics: the copies and fills done on the card since the last
 /// frame-rate line, by bytes, host copy read and host copy written (start
 /// and length; zeros for a fill): how many, and the last title addresses.
@@ -891,7 +1029,7 @@ fn noted(ops: &[Op]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
+            To::Slot(..) | To::Buffer(..) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
@@ -904,14 +1042,22 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let why: Vec<(&'static str, u64)> = std::mem::take(&mut *WHY_REFUSED.lock().unwrap_or_else(|e| e.into_inner()));
+    if !why.is_empty() {
+        let text: Vec<String> = why.iter().map(|(w, n)| format!("{n} {w}")).collect();
+        tracing::info!("submissions refused steps on the card, since the last line: {}", text.join("; "));
+    }
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {:.1} submissions with flights in the air, {:.1} of them \
+         reading what the flights write",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        d[4],
+        d[5],
     );
     #[cfg(feature = "diagnostics")]
     {

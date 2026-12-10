@@ -86,41 +86,14 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// GTA V PC-style keys for the stand-in pad (`VICTORY_KBM_GTA=1`, off by
-/// default), from Belobug/VIctory-Belobug-AMD pull request #295: the left
-/// stick stays W/A/S/D and the right one I/J/K/L (the mouse device moves the
-/// camera itself), and while the stand-in pad is the one in use the left and
-/// right mouse buttons are the triggers (LT aim, RT shoot) and the middle one
-/// R3. The host reports left/right modifiers (`0xA0..=0xA5`), not
-/// `0x10..=0x12`.
-const GTA_BUTTONS: [(u8, u32); 26] = [
-    (0x1B, MENU),           // Esc
-    (b'P', MENU),           // Pause / map
-    (b'V', VIEW),           // Camera
-    (0xA0, A),              // Left Shift: sprint
-    (0xA1, A),              // Right Shift: sprint
-    (0x0D, A),              // Enter: confirm (menus)
-    (0x20, X),              // Space: jump / climb
-    (b'X', X),              // X
-    (b'R', B),              // Reload / melee
-    (0x08, B),              // Backspace: back (menus)
-    (b'F', Y),              // Enter / leave a vehicle
-    (0x09, LEFT_SHOULDER),  // Tab: weapon wheel (LB)
-    (b'Q', RIGHT_SHOULDER), // Q: cover / handbrake (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl: crouch / horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: crouch / horn (L3)
-    (b'C', RIGHT_STICK),    // C: look behind (R3)
-    (0x14, RIGHT_STICK),    // Caps Lock (R3)
-    (b'H', RIGHT_STICK),    // H (R3)
-    (b'E', RIGHT),          // E: interact (D-pad right)
-    (0x27, RIGHT),          // Right arrow
-    (0x26, UP),             // Up arrow: phone (D-pad up)
-    (b'M', UP),             // M: phone (D-pad up)
-    (0x28, DOWN),           // Down arrow: minimap (D-pad down)
-    (b'Z', DOWN),           // Z: minimap (D-pad down)
-    (0x25, LEFT),           // Left arrow (D-pad left)
-    (b'G', LEFT),           // G: throw (D-pad left)
-];
+// GTA V PC-style keys for the stand-in pad (`VICTORY_KBM_GTA=1`, off by
+// default), from Belobug/VIctory-Belobug-AMD pull request #295, are the
+// defaults of `victory_gpu::binds`, which the keys menu (F2) changes while the
+// game runs: the left stick W/A/S/D, the right one I/J/K/L (the mouse device
+// moves the camera itself), and while the stand-in pad is the one in use the
+// left and right mouse buttons are the triggers (LT aim, RT shoot) and the
+// middle one R3. The host reports left/right modifiers (`0xA0..=0xA5`), not
+// `0x10..=0x12`.
 
 /// An opt-in switch's value: `1`, `true`, `yes` or `on`, whatever the case
 /// and the spaces around it.
@@ -128,7 +101,7 @@ fn parse_env_flag(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-/// `VICTORY_KBM_GTA=1`: the stand-in pad takes [`GTA_BUTTONS`].
+/// `VICTORY_KBM_GTA=1`: the stand-in pad takes the keys of `victory_gpu::binds`.
 fn gta_kbm() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
     *ON
@@ -251,9 +224,15 @@ fn fallback(keys: &[KeyState]) -> PadState {
     fallback_for(keys, gta_kbm())
 }
 
-/// The stand-in pad of `keys`: [`GTA_BUTTONS`] with `gta`, else
-/// [`FALLBACK_BUTTONS`] and the Z/C triggers.
+/// The stand-in pad of `keys`: the keys of `victory_gpu::binds` with `gta`
+/// (the keyboard's: the mouse's buttons come through [`Source::mouse_pad`]),
+/// else [`FALLBACK_BUTTONS`] and the Z/C triggers.
 fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
+    if gta {
+        return from_binds(victory_gpu::binds::pad_of(|vk| {
+            vk >= 0x08 && keys.iter().any(|k| u16::from(k.virtual_key) == vk)
+        }));
+    }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -261,20 +240,39 @@ fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
             0.0
         }
     };
-    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
     PadState {
-        buttons: table
+        buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if gta { 0.0 } else { on(b'Z') },
-        right_trigger: if gta { 0.0 } else { on(b'C') },
+        left_trigger: on(b'Z'),
+        right_trigger: on(b'C'),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
 }
+
+/// The keys table's pad as ours (the same bits).
+fn from_binds(p: victory_gpu::binds::Pad) -> PadState {
+    PadState {
+        buttons: p.buttons,
+        left_trigger: p.left_trigger,
+        right_trigger: p.right_trigger,
+        left_x: p.left_x,
+        left_y: p.left_y,
+        right_x: p.right_x,
+        right_y: p.right_y,
+    }
+}
+
+const _: () = assert!(
+    victory_gpu::binds::MENU == MENU
+        && victory_gpu::binds::A == A
+        && victory_gpu::binds::RIGHT == RIGHT
+        && victory_gpu::binds::RIGHT_STICK == RIGHT_STICK
+);
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
@@ -1339,6 +1337,17 @@ mod host {
         hid_slots: [Option<u64>; PADS],
         /// The mouse buttons as the stand-in pad's (`VICTORY_KBM_GTA=1`).
         mouse_buttons: MouseButtons,
+        /// The mouse as the stand-in pad's right stick (the camera), with GTA PC keys and the keys
+        /// menu's "mouse as the camera's stick" on: what it moved since the last poll, and when that was.
+        moved: (i64, i64),
+        stick: victory_gpu::binds::MouseStick,
+        stick_polled: Option<Instant>,
+    }
+
+    /// Whether the mouse's moves go to the right stick (and not to the mouse device, which would turn the
+    /// camera a second time).
+    fn mouse_is_stick() -> bool {
+        gta_kbm() && victory_gpu::binds::mouse().stick
     }
 
     impl Host {
@@ -1360,13 +1369,20 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::overlay_has_input();
             let buttons = if menu_open {
                 0
             } else {
                 [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
                     // SAFETY: virtual-key state query.
                     .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
+            };
+            // The mouse as the camera's stick: its moves go there (`mouse_pad`), not to the mouse device too.
+            let delta = if mouse_is_stick() {
+                self.moved = (self.moved.0 + delta.0, self.moved.1 + delta.1);
+                (0, 0)
+            } else {
+                delta
             };
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
@@ -1398,8 +1414,8 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            // Our menus (F1 settings, F2 keys) take the keyboard while shown.
+            if victory_gpu::overlay_has_input() {
                 return Vec::new();
             }
             let mut down = scripted();
@@ -1426,21 +1442,30 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::overlay_has_input();
+            let moved = std::mem::take(&mut self.moved);
+            let now = Instant::now();
+            let dt = self.stick_polled.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
             if !gta_kbm() || !active || menu_open {
                 self.mouse_buttons.reset();
+                self.stick.reset();
                 return PadState::default();
             }
             // SAFETY: plain virtual-key state queries.
-            let down = [0x01, 0x02, 0x04].map(|vk| unsafe { GetAsyncKeyState(vk) } < 0);
-            let [left, right, middle] = self.mouse_buttons.update(down, focused());
-            PadState {
-                // Left: shoot (RT); right: aim (LT); middle: look behind (R3).
-                right_trigger: if left { 1.0 } else { 0.0 },
-                left_trigger: if right { 1.0 } else { 0.0 },
-                buttons: if middle { RIGHT_STICK } else { 0 },
-                ..Default::default()
+            let down = victory_gpu::binds::MOUSE.map(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+            let held = self.mouse_buttons.update(down, focused());
+            // By default left shoots (RT), right aims (LT), middle looks behind (R3): the keys menu (F2)
+            // changes them.
+            let mut pad = from_binds(victory_gpu::binds::pad_of(|vk| {
+                victory_gpu::binds::MOUSE.iter().position(|&m| m == vk).is_some_and(|i| held[i])
+            }));
+            let settings = victory_gpu::binds::mouse();
+            if mouse_is_stick() {
+                (pad.right_x, pad.right_y) = self.stick.step(moved, dt, &settings);
+            } else {
+                self.stick.reset();
             }
+            pad
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {

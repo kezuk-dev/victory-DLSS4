@@ -1,5 +1,5 @@
 ﻿# VIctory-Fusion : lance le jeu avec les réglages de ce PC (Ryzen 7 5700X3D, RTX 4060 Ti 8 Go, 32 Go de RAM,
-# écran 1920x1080). Jouer.cmd l'appelle. Dans l'ordre :
+# écran 1920x1080). Jouer.cmd et le lanceur Vyron.exe (dossier launcher) l'appellent. Dans l'ordre :
 #   1. trouve le jeu (game_dir de victory.toml)
 #   2. sauvegarde les parties (%LOCALAPPDATA%\victory\data\7952987A), copie vérifiée fichier par fichier
 #   3. propose une fois de récupérer les fichiers DLSS de NVIDIA (environ 70 Mo, depuis le GitHub de NVIDIA)
@@ -7,18 +7,35 @@
 #      parties d'avant ont utilisées (moins de saccades)
 #   5. lance scripts\play-foxhound.ps1 avec le mode choisi ; pc-settings.txt ajoute les réglages de ce PC
 #
-# Modes (mesurés sur ce PC le 2026-11-27, dans le monde ; images affichées par seconde) :
-#         1 Series S, DLSS Qualité + génération d'images 2x       42 (au moins 38 à l'arrêt, 36 au 5e centile en marche)
-#         2 Series S, DLSS Performance + génération d'images 2x   44 (au moins 42 à l'arrêt, 36 au 5e centile en marche)
-#         3 Series S, DLSS Performance, sans génération            23, la latence la plus faible
-#         4 Series X en 1920x1080 natif, DLSS Performance + génération d'images 2x (non mesuré ainsi)
+# Modes (mesurés sur ce PC le 2026-12-01 sur la dernière sauvegarde, cinématiques puis marche et course ; images
+# calculées par seconde, compté seconde par seconde ; tools\essai.ps1 et secondes.ps1 sous %LOCALAPPDATA%\victory) :
+#         (2026-12-08, sur une partie plus loin et plus chargée : mode 1 médiane 15,8 avec les réglages
+#         d'aujourd'hui ; avec les choix enregistrés alors dans le menu F1 (lancer de rayons, pipelines
+#         précompilées « TEST », tampons dès 1 Mo) : 3,3. Voir pc-settings.txt.)
+#         1 Series S, DLSS Performance, sans génération d'images    médiane 21,5, 5e centile 11,1, 53 s sous 20 sur 151
+#         2 Series S, DLSS Qualité, sans génération d'images        médiane 20,5, 5e centile 10,6, 65 s sous 20 sur 150
+#           (textures, sans génération : carte pleine 3 à 4 fois sur 40 ; la génération d'images en prend la place :
+#           9 à 15 fois sur 40 avec elle)
+#         3 Series S, DLSS Qualité + génération d'images 2x         19,6 calculées, 40 affichées (5e centile 24)
+#         Sous 20 : les plans de cinématique les plus chargés (5 000 à 7 600 dessins par image), où le thread de
+#         soumission passe 75 à 95 ms par image à tenir à jour les copies de la mémoire du jeu.
+#         4 et 5 Series X en 1920x1080 natif + génération d'images 2x (non mesurés)
+# Essayés sans génération et laissés de côté : le tas de constantes lu en place (19,4, 5e centile 11,1), avec les
+# fenêtres dans la Resizable BAR (17,0, 5e centile 3,2), deux images d'avance (19,5, 5e centile 3,9).
 param(
     [ValidateSet('1', '2', '3', '4', '5')][string]$Mode = '1',
     [switch]$Check,
     [switch]$Shaders,
-    [switch]$NoBackup
+    [switch]$NoBackup,
+    # Appelé par le lanceur (Vyron.exe, dossier launcher) : sortie en UTF-8, étapes marquées « @@etape … »
+    # pour son écran de chargement, avancement des pipelines ligne à ligne, et aucune question (-GetDlss :
+    # télécharger les fichiers DLSS s'ils manquent ; le lanceur l'a demandé avant).
+    [switch]$Gui,
+    [switch]$GetDlss
 )
 $ErrorActionPreference = 'Stop'
+if ($Gui) { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false }
+function Step([string]$Name) { if ($Gui) { Write-Host "@@etape $Name" } }
 $repo = Split-Path $PSScriptRoot -Parent
 $victory = Join-Path $repo 'target\release\victory.exe'
 $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
@@ -45,14 +62,22 @@ if (-not $gameExe -or -not (Test-Path -LiteralPath $gameExe)) {
 }
 
 switch ($Mode) {
-    '1' { $opts = @{ SeriesS = $true; Dlss = 'quality'; FrameGen = $true }; $what = 'Series S, DLSS Qualité + génération d''images 2x (net et fluide)' }
-    '2' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true }; $what = 'Series S, DLSS Performance + génération d''images 2x (le plus de marge)' }
-    # Sans génération d'images, la carte a de la marge et le thread de soumission limite : le tas de constantes
-    # lu en place et les fenêtres dans la Resizable BAR le soulagent (19,6 -> 23,2 fps mesurés).
-    '3' { $opts = @{ SeriesS = $true; Dlss = 'performance'; NoFrameGenReady = $true; Base = @{ VICTORY_PORT_CONSTANTS = '1'; VICTORY_WINDOWS_BAR_MB = '512' } }; $what = 'Series S, DLSS Performance, sans génération d''images (le plus réactif)' }
+    # Sans génération d'images (ni prête) : sa mémoire va aux textures (la limite des textures passe de 80 à
+    # 90 % du budget de la carte) et les images calculées sont celles qu'on voit.
+    '1' { $opts = @{ SeriesS = $true; Dlss = 'performance'; NoFrameGenReady = $true }; $what = 'Series S, DLSS Performance, sans génération d''images (le plus fluide, textures complètes)' }
+    '2' { $opts = @{ SeriesS = $true; Dlss = 'quality'; NoFrameGenReady = $true }; $what = 'Series S, DLSS Qualité, sans génération d''images (un peu plus net)' }
+    '3' { $opts = @{ SeriesS = $true; Dlss = 'quality'; FrameGen = $true }; $what = 'Series S, DLSS Qualité + génération d''images 2x' }
     '4' { $opts = @{ Res = '1080'; Dlss = 'performance'; FrameGen = $true }; $what = 'Series X en 1920x1080 natif, DLSS Performance + génération d''images 2x (plus détaillé)' }
     '5' { $opts = @{ Res = '1080'; Dlss = 'quality'; FrameGen = $true }; $what = 'Series X en 1920x1080 natif, DLSS Qualité + génération d''images 2x' }
 }
+# La part de la carte pour les textures (mesuré le 2026-12-08, voir pc-settings.txt) : 75 % avec génération
+# d'images (elle prend 1,5 à 2 Go de la carte).
+# Sans elle (séries BJ-BK du 2026-12-10) : 768 Mo des fenêtres de l'allocateur du jeu (sommets, indices,
+# constantes) vont dans la mémoire de la carte au lieu d'être lus par le bus. Les listes du jeu prennent
+# 32,4-33,4 ms de carte au lieu de 36,1-36,8, pour 25,3-26,1 images/s au lieu de 24,3-24,5. La limite des
+# textures passe de 86 à 93 % pour qu'elles gardent leur place (carte pleine 1 à 4 fois sur 38 comme avant,
+# au plus 6,6 à 6,9 Go utilisés d'un budget de 7,1).
+$opts.Base = if ($opts.FrameGen) { @{ VICTORY_TEXTURE_ROOM_PERCENT = '75' } } else { @{ VICTORY_TEXTURE_ROOM_PERCENT = '93'; VICTORY_CARD_WINDOWS_MB = '768' } }
 
 # L'état du PC pour la génération d'images et la mémoire.
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
@@ -70,11 +95,14 @@ if ($Check) {
     Write-Host "HAGS     : $(if ($hagsOff) { 'désactivé : la génération d''images ne marchera pas' } else { 'activé' })"
     Write-Host "mémoire  : $ramGB Go de RAM, $commitGB Go de mémoire validable (RAM + fichier d'échange)"
     # Le cache de shaders du pilote NVIDIA, plafonné par application : un fichier plein n'en garde plus.
-    $full = @(Get-ChildItem "$env:LOCALAPPDATA\NVIDIA\DXCache" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 2GB })
-    if ($full.Count) {
-        Write-Host "cache    : un fichier du cache de shaders NVIDIA est à 2 Go ($($full[0].Name)) : s'il est celui de la"
-        Write-Host '           couche, des pipelines se recompilent à chaque partie. Panneau de configuration NVIDIA >'
-        Write-Host '           Gérer les paramètres 3D > Taille du cache de shaders : Illimitée.'
+    # Les pilotes récents le découpent en fichiers de 256 à 512 Mo : c'est le total qui compte.
+    $dx = @(Get-ChildItem "$env:LOCALAPPDATA\NVIDIA\DXCache" -File -ErrorAction SilentlyContinue)
+    $dxGB = [math]::Round((($dx | Measure-Object Length -Sum).Sum) / 1GB, 1)
+    Write-Host "cache    : cache de shaders NVIDIA $dxGB Go ($($dx.Count) fichiers)"
+    if ($dxGB -ge 1.8) {
+        Write-Host '           Proche ou au-delà de 2 Go : si la taille du cache n''est pas Illimitée, le pilote n''y range'
+        Write-Host '           plus rien et des pipelines se recompilent à chaque partie (saccades). Panneau de configuration'
+        Write-Host '           NVIDIA > Gérer les paramètres 3D > Taille du cache de shaders : Illimitée.'
     }
     exit 0
 }
@@ -82,7 +110,8 @@ if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'Le jeu tour
 
 # 2. Sauvegarde des parties, vérifiée fichier par fichier ; les 5 plus récentes sont gardées.
 if (-not $NoBackup) {
-    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
+    Step 'sauvegarde'
+    $src =Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
     if (Test-Path $src) {
         $root = Join-Path $env:USERPROFILE 'victory-save-backups'
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}' -f (Get-Date))
@@ -106,9 +135,10 @@ if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
     Write-Host ''
     Write-Host 'Les fichiers DLSS et génération d''images de NVIDIA ne sont pas là (environ 70 Mo,'
     Write-Host 'téléchargés depuis github.com/NVIDIA-RTX/Streamline, sous la licence de NVIDIA).'
-    $answer = Read-Host 'Les télécharger maintenant ? (O/N)'
+    $answer = if ($Gui) { if ($GetDlss) { 'o' } else { 'n' } } else { Read-Host 'Les télécharger maintenant ? (O/N)' }
     if ($answer -match '^[oOyY]') {
-        try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
+        Step 'dlss'
+        try { &(Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
         catch { Write-Host "Échec ($($_.Exception.Message)) : le jeu tourne sans DLSS ni génération d'images." }
     } else {
         Write-Host 'Sans eux, le jeu utilise sa propre mise à l''échelle, sans génération d''images.'
@@ -127,6 +157,7 @@ if ($commitGB -lt 48) {
 
 # La compilation, la première fois (ou si target\release\victory.exe a été effacé).
 if (-not (Test-Path $victory)) {
+    Step 'compilation'
     Write-Host 'Première fois : compilation de la couche (quelques minutes) ...'
     Push-Location $repo
     try { cargo build --release --locked -p victory } finally { Pop-Location }
@@ -138,27 +169,48 @@ if (-not (Test-Path $victory)) {
 $mark = Join-Path $env:LOCALAPPDATA 'victory\fusion-shaders.txt'
 $stamp = [string](Get-Item $victory).LastWriteTimeUtc.Ticks
 $done = if (Test-Path $mark) { (Get-Content $mark -TotalCount 1) } else { '' }
+# Ces deux étapes préparent seulement : si l'une échoue, le jeu se lance quand même. ($ErrorActionPreference
+# 'Stop' faisait d'un message d'erreur de victory.exe un arrêt du script : le jeu ne démarrait plus.)
+$ErrorActionPreference = 'Continue'
 if ($Shaders -or $done -ne $stamp) {
-    Write-Host 'Traduction des shaders du jeu à l''avance (quelques minutes, une fois par compilation) ...'
+    Step 'shaders'
+    Write-Host'Traduction des shaders du jeu à l''avance (quelques minutes, une fois par compilation) ...'
     $env:VICTORY_HOST_WAVE = '32'   # NVIDIA : vagues de 32
     Push-Location $repo
-    try { & $victory shaders; if ($LASTEXITCODE -eq 0) { Set-Content -Path $mark -Value $stamp -Encoding ASCII } }
+    try {
+        & $victory shaders
+        if ($LASTEXITCODE -eq 0) { Set-Content -Path $mark -Value $stamp -Encoding ASCII }
+        else { Write-Host "La traduction des shaders s'est arrêtée (code $LASTEXITCODE) : elle reprendra au prochain lancement." }
+    }
+    catch { Write-Host "La traduction des shaders a échoué ($($_.Exception.Message)) : le jeu se lance quand même." }
     finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE -ErrorAction SilentlyContinue }
 }
 # Les pipelines que les parties d'avant ont dessinées et que le pilote n'a pas encore faites (environ une
 # seconde quand il n'y en a pas ; quelques minutes après une mise à jour du pilote ou de la couche).
+Step 'pipelines'
 Write-Host 'Pipelines des parties précédentes ...'
 $env:VICTORY_HOST_WAVE = '32'
 $env:VICTORY_LOG = 'warn'
 Push-Location $repo
-try { & $victory warm --used 2>$null | Select-Object -Last 1 }
+try {
+    # Le lanceur montre l'avancement (« 3000 of 8000, 41 s ») : toutes les lignes ; la console, la dernière.
+    if ($Gui) { & $victory warm --used 2>$null | ForEach-Object { "$_" } }
+    else { & $victory warm --used 2>$null | Select-Object -Last 1 }
+    if ($LASTEXITCODE -ne 0) { Write-Host "Les pipelines d'avance n'ont pas été faites (code $LASTEXITCODE) : le jeu se lance quand même." }
+}
+catch { Write-Host "Les pipelines d'avance ont échoué ($($_.Exception.Message)) : le jeu se lance quand même." }
 finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE, Env:VICTORY_LOG -ErrorAction SilentlyContinue }
 if ($Shaders) { exit 0 }
 
 # 5. Lancement.
+Step 'lancement'
 Write-Host ''
 Write-Host "Lancement : $what"
 Write-Host 'En jeu : F1 menu des réglages, F3 statistiques. Garde cette fenêtre ouverte pendant la partie.'
 Write-Host 'Les choix enregistrés dans le menu F1 passent avant ce mode (option R de Jouer.cmd pour les effacer).'
 $ErrorActionPreference = 'Continue'
+# Pour le lanceur : « Enregistrer et relancer » du menu F1 laisse ce fichier et finit la partie ; le lanceur
+# relance le jeu lui-même (pas de console PowerShell à part).
+if ($Gui) { $opts.More = @{ VICTORY_LAUNCHER_RESTART = (Join-Path $env:LOCALAPPDATA 'victory\lanceur-relance.txt') } }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts
+if ($Gui) { Write-Host "@@fin $LASTEXITCODE" }

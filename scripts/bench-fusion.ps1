@@ -21,8 +21,14 @@ param(
     [int]$Seconds = 200,
     [int]$Measure = 60,
     [int]$MinDraws = 1500,
-    [ValidateSet('release', 'diag')][string]$Build = 'release',
-    [string]$Keys = '20:Enter,26:Enter,32:Enter,38:Enter,44:Enter,50:Enter'
+    [ValidateSet('release', 'diag', 'sysheap')][string]$Build = 'release',
+    [string]$Keys = '20:Enter,26:Enter,32:Enter,38:Enter,44:Enter,50:Enter',
+    # -Drive : Entrée toutes les 3 s tant que le jeu n'est pas dans le monde (écran titre, « select player »,
+    # chargement), puis le même parcours depuis l'arrivée (marche, course, marche) et -InWorld secondes de mesure
+    # comptées depuis l'arrivée. Les touches passent par VICTORY_KEYS_FILE ; -Keys n'est pas utilisé.
+    [switch]$Drive,
+    [int]$InWorld = 120,
+    [int]$MaxMenu = 240
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -53,7 +59,13 @@ $menuFile = Join-Path $repo 'victory-settings.txt'
 $aside = "$menuFile.bench-aside"
 if (Test-Path $menuFile) { Move-Item $menuFile $aside -Force }
 
-$extra = @{ VICTORY_KEYS = $Keys; VICTORY_MOUSE_CAPTURE = '0' }
+$keysFile = Join-Path $env:TEMP "victory-bench-keys-$PID.txt"
+if ($Drive) {
+    Set-Content -Path $keysFile -Value '' -Encoding ASCII
+    $extra = @{ VICTORY_KEYS_FILE = $keysFile; VICTORY_MOUSE_CAPTURE = '0' }
+} else {
+    $extra = @{ VICTORY_KEYS = $Keys; VICTORY_MOUSE_CAPTURE = '0' }
+}
 foreach ($k in $More.Keys) { $extra[$k] = $More[$k] }
 $launchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'play-foxhound.ps1'), '-Exe', $gameExe,
     '-Build', $Build, '-Res', $Res, '-Dlss', $Dlss, '-Fps', $Fps)
@@ -70,11 +82,56 @@ $before = @(Get-ChildItem $logs -Filter 'foxhound-*.log' -ErrorAction SilentlyCo
 $began = Get-Date
 $shell = Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launch) -PassThru -WindowStyle Minimized
 try {
-    while (((Get-Date) - $began).TotalSeconds -lt $Seconds) {
-        Start-Sleep -Seconds 5
-        if ($shell.HasExited) { break }
+    if ($Drive) {
+        # Le journal de cette partie, puis la dernière ligne de fréquence d'images : dans le monde à 1 500 dessins.
+        # Le jeu lit ce fichier pendant qu'on y ajoute : une écriture refusée est refaite
+        # (une erreur ici arrêtait l'essai, run L6).
+        $key = {
+            param($k, $hold)
+            for ($try = 0; $try -lt 20; $try++) {
+                try { Add-Content -Path $keysFile -Value ("{0} {1}" -f $k, $hold) -Encoding ASCII -ErrorAction Stop; return }
+                catch { Start-Sleep -Milliseconds 50 }
+            }
+            Write-Host "touche $k pas écrite"
+        }
+        $arrived = $null
+        while (-not $arrived -and ((Get-Date) - $began).TotalSeconds -lt $MaxMenu) {
+            Start-Sleep -Seconds 3
+            if ($shell.HasExited) { break }
+            $cur = Get-ChildItem $logs -Filter 'foxhound-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notin $before } | Sort-Object LastWriteTime | Select-Object -Last 1
+            $drawsNow = 0
+            if ($cur) {
+                # Le jeu écrit le journal pendant la lecture : une lecture ratée attend le tour suivant
+                # (une erreur ici arrêtait l'essai et fermait le jeu).
+                try {
+                    $tail = Get-Content $cur.FullName -Tail 200 -ErrorAction Stop | Where-Object { $_ -match ' (\d+) draws/frame, dropped' } | Select-Object -Last 1
+                    if ($tail -match ' (\d+) draws/frame, dropped') { $drawsNow = [int]$Matches[1] }
+                } catch { }
+            }
+            if ($drawsNow -ge 1500) { $arrived = Get-Date; break }
+            # Rien tant que la fenêtre ne dessine pas (le chargement des shaders) : Entrée sinon.
+            if (((Get-Date) - $began).TotalSeconds -ge 15) { & $key 'Enter' 0.2 }
+        }
+        if ($arrived) {
+            Write-Host ("dans le monde {0:N0} s après le lancement" -f ($arrived - $began).TotalSeconds)
+            # Le parcours, depuis l'arrivée : 20 s pour la caméra et les textures, marche 60 s dont 60 s de course, puis marche.
+            Start-Sleep -Seconds 20
+            & $key 'W' 60
+            & $key 'Shift' 60
+            Start-Sleep -Seconds 65
+            & $key 'W' 40
+            while (((Get-Date) - $arrived).TotalSeconds -lt $InWorld -and -not $shell.HasExited) { Start-Sleep -Seconds 2 }
+        } else {
+            Write-Host "pas dans le monde après $MaxMenu s"
+        }
+    } else {
+        while (((Get-Date) - $began).TotalSeconds -lt $Seconds) {
+            Start-Sleep -Seconds 5
+            if ($shell.HasExited) { break }
+        }
     }
 } finally {
+    Remove-Item $keysFile -ErrorAction SilentlyContinue
     Get-Process victory -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 2
     if (-not $shell.HasExited) { Stop-Process -Id $shell.Id -Force -ErrorAction SilentlyContinue }

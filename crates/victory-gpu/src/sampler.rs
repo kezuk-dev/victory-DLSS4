@@ -84,7 +84,11 @@ impl Fields {
         let trilinear = self.min == 1 && self.mag == 1 && self.mip == 2 && max_lod > min_lod;
         let forced = force > 1 && reduction == 0 && (aniso || trilinear);
         let aniso = aniso || forced;
-        let anisotropy = if forced { self.anisotropy.max(force) } else { self.anisotropy };
+        let anisotropy = if forced {
+            self.anisotropy.max(force).min(16)
+        } else {
+            self.anisotropy
+        };
         let filter = if aniso {
             0x55
         } else {

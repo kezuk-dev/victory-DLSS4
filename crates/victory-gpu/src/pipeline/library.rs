@@ -258,6 +258,27 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the name of the pipeline this thread makes is given in the
+    /// library: its static samplers' places ([`with_samplers_tag`]).
+    static TAG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The pipelines this thread makes while the guard lives have static samplers
+/// made at the start in a fixed order (`super::samplers`), whose places
+/// `tag` names: their names in the library hold it. `None`: none such.
+pub(crate) fn with_samplers_tag(tag: Option<String>) -> SamplersTag {
+    SamplersTag(TAG.with(|t| t.replace(tag)))
+}
+
+/// While it lives, the pipelines this thread makes are named with the tag
+/// given ([`with_samplers_tag`]); the one before comes back when it goes.
+pub(crate) struct SamplersTag(Option<String>);
+
+impl Drop for SamplersTag {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        TAG.with(|t| *t.borrow_mut() = before);
+    }
 }
 
 /// The pipelines this thread makes while the guard lives have static
@@ -279,9 +300,10 @@ thread_local! {
 /// run, the image was smooth). Every loaded pipeline with static samplers
 /// may read through another one's: other filters, address modes, levels
 /// and comparisons.
-/// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
+/// Those whose samplers were all made at the start in a fixed order
+/// (`super::samplers`, on by default) are not here: their places are the same
+/// in every run, and they go through the library under names that hold them
+/// ([`with_samplers_tag`]). The others are compiled every run.
 pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
     StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
 }
@@ -568,6 +590,10 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // With static samplers made in a fixed order: their places are part of
+    // the name (`super::samplers::tag`).
+    let tagged = TAG.with(|t| t.borrow().as_ref().map(|tag| format!("{name}~{tag}")));
+    let name = tagged.as_deref().unwrap_or(name);
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
@@ -608,19 +634,137 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    // A save running: stored after it, the pipeline handed back now.
+    let _stores = match library.saving.try_read() {
+        Ok(stores) => stores,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) if save_aside_on() => {
+            AFTER_SAVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_owned(), pso.clone()));
+            return Ok(pso);
+        }
+        Err(std::sync::TryLockError::WouldBlock) => library.saving.read().unwrap_or_else(|e| e.into_inner()),
+    };
     let _call = call("store", name);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    let stored = unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) };
+    if stored.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+    } else {
+        refused_said(name, &refused, stored.as_ref().err());
     }
     Ok(pso)
+}
+
+/// Says (the first 16, then every 256th) a pipeline the library would not
+/// load and then would not store: made again by every run.
+fn refused_said(name: &str, load: &windows::core::Error, store: Option<&windows::core::Error>) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_multiple_of(256) {
+        let label = LABEL.with(|l| l.borrow().clone());
+        tracing::info!(
+            n,
+            name,
+            label,
+            load = %load,
+            load_code = format_args!("{:#x}", load.code().0),
+            store = ?store.map(|e| format!("{e} ({:#x})", e.code().0)),
+            "a pipeline the library neither loaded nor stored: made again at every run"
+        );
+    }
+}
+
+/// Whether the workers' saves of the library are made by a thread of their
+/// own in the background (`VICTORY_LIBRARY_SAVE_ASIDE=0`: by the worker that
+/// asks, as before).
+///
+/// With the pipelines that have static samplers kept again
+/// (`super::samplers`) the library is some 165 MB, written whole at every
+/// save: a save in the middle of the opening's heaviest shots stood among its
+/// worst frames (run S3: 400 to 900 ms), on a processor with no room left,
+/// while the worker that made it held back the pipelines made meanwhile. The
+/// thread runs in the system's background mode (lowest processor, disk and
+/// memory priority), and a pipeline made while a save runs is stored after
+/// it ([`AFTER_SAVE`]) instead of waiting for it.
+fn save_aside_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// Pipelines made while a save ran, stored once it is done.
+static AFTER_SAVE: Mutex<Vec<(String, ID3D12PipelineState)>> = Mutex::new(Vec::new());
+
+/// [`save`] (not `now`), by the background thread ([`save_aside_on`]).
+pub(crate) fn save_aside() {
+    if !save_aside_on() {
+        save(false);
+        return;
+    }
+    static ASKED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-library-save".into()).spawn(|| {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+            // SAFETY: a plain call on our own thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+            loop {
+                {
+                    let mut asked = ASKED.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*asked {
+                        asked = ASKED.1.wait(asked).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *asked = false;
+                }
+                save(false);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread for the library's saves");
+        }
+    });
+    *ASKED.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    ASKED.1.notify_one();
+}
+
+/// Stores the pipelines made while a save ran ([`AFTER_SAVE`]).
+fn store_after_save(library: &Library) {
+    let after = std::mem::take(&mut *AFTER_SAVE.lock().unwrap_or_else(|e| e.into_inner()));
+    if after.is_empty() {
+        return;
+    }
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    for (name, pso) in after {
+        let wide = HSTRING::from(name.as_str());
+        // SAFETY: a live pipeline (kept by the list until now).
+        if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
+    if let Some(library) = library() {
+        store_after_save(library);
+    }
+    let _after = StoreAfter;
+    save_now(now);
+}
+
+/// On the way out of [`save`]: what was made meanwhile is stored.
+struct StoreAfter;
+
+impl Drop for StoreAfter {
+    fn drop(&mut self) {
+        if let Some(library) = library() {
+            store_after_save(library);
+        }
+    }
+}
+
+fn save_now(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
@@ -631,6 +775,8 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    // The static samplers met in this run, for the next to make first.
+    super::samplers::save(dir);
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
@@ -731,7 +877,7 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
-fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);

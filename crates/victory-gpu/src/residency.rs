@@ -103,13 +103,26 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// `VICTORY_HOST_PRESSURE=1`: the layer behaves as under host memory
+/// pressure whatever memory is left (`0`: never); otherwise as measured.
+/// For comparing runs on a machine whose page file was enlarged (2026-12-03:
+/// with 32 GB of it the pressure that every run had met was gone).
+fn forced_pressure() -> Option<bool> {
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    *FORCED.get_or_init(|| match std::env::var("VICTORY_HOST_PRESSURE").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    })
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = forced_pressure().unwrap_or_else(|| next_pressure(was, physical, commit));
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -146,6 +159,16 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// `VICTORY_PREFETCH_MB`: the textures a frame stages ahead of the draws,
+/// at most, in MB, with room in host memory (none: as many as the pass's
+/// budget, 192 MB a frame, three times that while a backlog drains).
+fn prefetch_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_PREFETCH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(u64::MAX, |mb| mb << 20)
+    })
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -154,7 +177,7 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     } else if pressure || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {
-        bytes
+        bytes.min(prefetch_cap())
     }
 }
 

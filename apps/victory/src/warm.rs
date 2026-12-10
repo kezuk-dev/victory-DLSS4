@@ -23,7 +23,10 @@ const SLOW_MS: f64 = 1000.0;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    // This build's own pipelines' folder (`d3d12x::use_shader_cache` says why), made
+    // if missing: `warm` stopped with "path not found" on a fresh one, and the
+    // launcher stopped with it before the game started.
+    Ok(victory_hle::modules::d3d12x::pipelines_dir(&cfg.cache_subdir("shaders")?))
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -89,7 +92,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count % 1000 == 0 {
+                            if count.is_multiple_of(1000) {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);

@@ -234,8 +234,48 @@ pub(crate) fn count(verdict: Verdict, joined: bool) {
     }
 }
 
+/// Of [`Verdict::Rebound`] executions, what the title changed since the
+/// list's last indirect execution (`crate::draw::State`'s kinds: pipeline,
+/// heaps, tables, root views, vertex buffers, index buffer), then those where
+/// only root views changed, and those where only what a command signature
+/// can set per record changed (root views, vertex and index buffers).
+static REBOUND: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// A [`Verdict::Rebound`] execution: `changed` by kind (as [`REBOUND`]).
+pub(crate) fn count_rebound(changed: [bool; 6]) {
+    for (k, &c) in changed.iter().enumerate() {
+        if c {
+            REBOUND[k].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let [pipeline, heaps, tables, views, vertex, index] = changed;
+    if views && !(pipeline || heaps || tables || vertex || index) {
+        REBOUND[6].fetch_add(1, Ordering::Relaxed);
+    }
+    if (views || vertex || index) && !(pipeline || heaps || tables) {
+        REBOUND[7].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
+    let r: [f64; 8] = std::array::from_fn(|i| REBOUND[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if r.iter().any(|&v| v > 0.0) {
+        tracing::info!(
+            "indirect executions after the title changed their binding, per frame, by what changed (one may count \
+             under several): the pipeline {:.0}, heaps {:.0}, tables {:.0}, root views {:.0}, vertex buffers {:.0}, \
+             the index buffer {:.0}; root views alone {:.0}; only what a command signature sets per record (root \
+             views, vertex and index buffers) {:.0}",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            r[6],
+            r[7]
+        );
+    }
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
         std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;

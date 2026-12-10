@@ -39,9 +39,12 @@ fn host_gpu_failed(what: &str) -> ! {
 
 /// Translates `container` into the cache ([`use_shader_cache`]) ahead of
 /// any run: whether it was there already, or why it does not translate.
+/// Its programs go into the index of the precompiled pipeline methods too
+/// (`victory_gpu::precompiled`).
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
+        victory_gpu::precompiled::record(container);
         victory_gpu::shader_cache::precompile(container)
     }
     #[cfg(not(windows))]
@@ -56,6 +59,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
+        victory_gpu::precompiled::record(container);
         victory_gpu::shader_cache::precompile(container).map(|was_there| !was_there)
     }
     #[cfg(not(windows))]
@@ -67,15 +71,61 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
+/// (`pipelines-fusion`), and the index of the precompiled pipeline methods'
+/// programs (`precompiled`).
+///
+/// VIctory-Fusion: the pipelines' folder is this build's own. `pipelines` is
+/// shared with Whiplash-NVIDIA, which keeps the same cache folder: each
+/// program replaced the other's pipeline library and pipeline books there,
+/// so every switch between the two made its pipelines again (stutter and
+/// draws dropped while they were made). The shader translations stay shared
+/// (each translator's are keyed by its own sources), and so does
+/// `precompiled` (content-addressed).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
-        victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+        victory_gpu::pipeline::use_pipeline_cache(pipelines_dir(&dir));
+        victory_gpu::precompiled::use_precompiled(dir.with_file_name("precompiled"));
         victory_gpu::shader_cache::use_shader_cache(dir);
     }
     #[cfg(not(windows))]
     let _ = dir;
+}
+
+/// The files of the shared `pipelines` folder this build reads: the pipeline
+/// books (what earlier runs made and drew with) and what `victory warm` did.
+/// Not the pipeline library (`host-pipelines.bin`): the last program to save
+/// it there may have been Whiplash, whose translations differ.
+const PIPELINE_BOOKS: [&str; 6] = [
+    "known-pipelines.bin",
+    "known-shaders.bin",
+    "early-pipelines.txt",
+    "slow-pipelines.txt",
+    "warm-done.txt",
+    "warm-bad.txt",
+];
+
+/// This build's pipelines' folder beside the shader translations `shaders`
+/// (`pipelines-fusion`), made if missing. The first time, it starts from the
+/// books of the shared `pipelines` folder, so that `victory warm --used` and
+/// the early pipelines keep what earlier runs learned. A copy that fails
+/// leaves that book to be written again: nothing worse than a first run.
+pub fn pipelines_dir(shaders: &std::path::Path) -> std::path::PathBuf {
+    let dir = shaders.with_file_name("pipelines-fusion");
+    if !dir.is_dir() {
+        let shared = shaders.with_file_name("pipelines");
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                let copied = PIPELINE_BOOKS
+                    .iter()
+                    .filter(|name| std::fs::copy(shared.join(name), dir.join(name)).is_ok())
+                    .count();
+                tracing::info!(dir = %dir.display(), copied, "this build's pipelines' folder made, from the shared folder's books");
+            }
+            Err(e) => tracing::warn!(dir = %dir.display(), error = %e, "this build's pipelines' folder could not be made"),
+        }
+    }
+    dir
 }
 
 pub(crate) fn module() -> HleModule {

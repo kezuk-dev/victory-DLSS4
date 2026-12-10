@@ -101,7 +101,7 @@ pub(crate) struct ResourceDesc {
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
-    fn from_level(&self, base: u32) -> ResourceDesc {
+    fn levels_from(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
         if base > 0 {
             d.width = (d.width >> base).max(1);
@@ -509,7 +509,7 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    let _ = crate::host::resident(&host.device, &texture);
+    let _ = crate::host::resident(&host.device, &texture, crate::host::Made::Texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -570,7 +570,7 @@ fn twin_texture(
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
-            let _ = crate::host::resident(&host.device, &texture);
+            let _ = crate::host::resident(&host.device, &texture, crate::host::Made::Texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -1434,6 +1434,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // Its replacement could not be sure of room in the blocks
+    // (`crate::pool::in_holes`): the copy stays, and the slot waits.
+    if crate::pool::holes_only() {
+        crate::pool::missed_hole();
+        return;
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -1689,6 +1695,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
+            // Its tiles are memory of their own (`crate::tiles`), not the
+            // blocks' room: it waits for room on the card, as before.
+            if partly && crate::pool::holes_only() {
+                crate::pool::missed_hole();
+                return None;
+            }
             let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
             let cut = reserved
                 .as_ref()
@@ -1714,10 +1726,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // (Not made for want of room in the blocks: asked again later.)
+            if !crate::pool::holes_only() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1978,14 +1993,62 @@ pub(crate) fn room_percent() -> u64 {
     })
 }
 
+/// The share of the budget for textures while frame generation shows
+/// generated frames, when `VICTORY_TEXTURE_ROOM_PERCENT` gives less
+/// (`VICTORY_TEXTURE_ROOM_PERCENT_FG`, 50 to 97; unset or 0: none, the set
+/// share stays: off by default since 2026-12-05, see below).
+///
+/// The launcher sets 80 when frame generation is on from the start: its
+/// 1.5 to 2 GB are made at its first generated frame, after the world's
+/// first textures, which had filled the card to nine tenths of its budget
+/// (no generated frames on a 12 GB card). Once they are made, the card's
+/// use counts them, and the fifth held back for them is held back twice:
+/// in the user's play of 2026-12-04 (8 GB card, frame generation x2) new
+/// textures waited from the arrival in Palmetto on, 5,690 to 6,000 MB
+/// weighed against a line of 5,688 with 6,555 MB of a budget of 7,110 in
+/// use; slots written with another texture of the same kind kept showing
+/// the old one meanwhile (wrong, reddish leaves). At 88 (6,257 MB there)
+/// the use stays some 200 MB under the budget, with the texture blocks'
+/// free space as it was (about 700 MB of it counted in the use).
+///
+/// Off by default since 2026-12-05: in the same player's 34 minutes with
+/// it at 88 (2026-12-05 16:15) the card went past its budget once the
+/// texture blocks' free room grew (1.1 then 1.73 GB of it counted as free
+/// for the line), DLSS turned frame generation off 20 times ("out of
+/// VRAM", none at 80 on 2026-12-04), the line fell back to 80 for good and
+/// the leaves were wrong all the same. The blocks' free room is what new
+/// textures take now (`crate::draw` `texture_holes`).
+#[cfg(windows)]
+fn room_percent_fg() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| parse_room_percent_fg(std::env::var("VICTORY_TEXTURE_ROOM_PERCENT_FG").ok().as_deref()))
+}
+
+#[cfg(any(windows, test))]
+fn parse_room_percent_fg(set: Option<&str>) -> u64 {
+    match set.map(|v| v.trim().parse::<u64>()) {
+        None | Some(Ok(0)) | Some(Err(_)) => 0,
+        Some(Ok(percent)) => percent.clamp(50, 97),
+    }
+}
+
+/// The share [`room_line`] takes when `VICTORY_TEXTURE_ROOM_PERCENT` sets
+/// `set`: raised to `fg` while frame generation shows generated frames.
+#[cfg(any(windows, test))]
+fn room_percent_now(set: u64, fg: u64, generating: bool) -> u64 {
+    if generating && fg > set { fg } else { set }
+}
+
 /// The line [`room`] weighs the card's use against, in bytes of a budget
-/// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
+/// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set (more
+/// while frame generation runs: [`room_percent_fg`]), else [`line_for`] it.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
-        budget / 100 * room_percent()
+    // (The share the launcher sets keeps room for frame generation: once it was let go of for want
+    // of memory, its memory given back, the line is that of a run without it.)
+    if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) && !crate::streamline::framegen_released() {
+        budget / 100 * room_percent_now(room_percent(), room_percent_fg(), crate::streamline::framegen_generating())
     } else {
         line_for(budget)
     }
@@ -2730,6 +2793,12 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    // Only in the blocks' free room (`crate::pool::in_holes`): none of its
+    // own, which would make the card's memory in use grow.
+    if crate::pool::holes_only() {
+        crate::pool::missed_hole();
+        return None;
+    }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
@@ -2764,13 +2833,13 @@ fn host_texture_as(
         }
     };
     if let Err(e) = &made {
-        crate::residency::allocation_error(&e);
+        crate::residency::allocation_error(e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
+        && let Err(e) = crate::host::resident(&host.device, t, crate::host::Made::Texture).and_then(|()| crate::host::mapped(&host.device))
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
@@ -3192,8 +3261,9 @@ static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>
 #[cfg(windows)]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// See [`PLACED_TWINS`].
+/// See [`PLACED_TWINS`] (read by the diagnostics build's copy statistics).
 #[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -4822,6 +4892,21 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    /// The launcher's share for frame generation on from the start (80) is
+    /// raised while generated frames are shown, never lowered.
+    #[test]
+    fn the_textures_share_grows_once_frame_generation_runs() {
+        assert_eq!(parse_room_percent_fg(None), 0);
+        assert_eq!(parse_room_percent_fg(Some("88")), 88);
+        assert_eq!(parse_room_percent_fg(Some("0")), 0);
+        assert_eq!(parse_room_percent_fg(Some(" 99 ")), 97);
+        assert_eq!(parse_room_percent_fg(Some("abc")), 0);
+        assert_eq!(room_percent_now(80, 88, false), 80);
+        assert_eq!(room_percent_now(80, 88, true), 88);
+        assert_eq!(room_percent_now(92, 88, true), 92);
+        assert_eq!(room_percent_now(80, 0, true), 80);
     }
 
     /// The room kept for render targets goes once the world's targets are

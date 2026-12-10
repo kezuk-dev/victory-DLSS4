@@ -123,7 +123,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, TABLE_CBV_SPACE, table_cbv_register, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -166,6 +166,40 @@ pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
 /// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
 /// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
 const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+
+#[cfg(test)]
+thread_local! {
+    /// [`table_root_cbvs`] for the tests of one thread.
+    pub(crate) static TABLE_ROOT_CBVS_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a constant buffer a table holds, read as one at a place the code
+/// fixes, becomes a root CBV of its own ([`TABLE_CBV_SPACE`],
+/// [`HostShader::table_cbvs`]; `VICTORY_TABLE_ROOT_CBV=1`; off by default:
+/// read through the view heap, as before).
+///
+/// The title's tables hold the draw's constant buffer beside its views: the
+/// host made every such table afresh for each draw (some 14,000 tables and
+/// 100,000 slots a frame in the heaviest shots, 146 ms of the recording
+/// threads' 229, profile P17), its views copied again, because the constants
+/// are copied for each draw and the shader read them at their place in the
+/// table. As root CBVs the host binds their copy for each draw, and the
+/// table, views only, is the title's own. Part of the translation: the
+/// shader cache keys on it.
+///
+/// Measured 2026-12-03 (runs W3 to W6): the tables made afresh halved
+/// (14,000 to 8,000 a frame; the rest lie past the host's heap), their time
+/// fell some 5 %, the frame rate did not move (21.7 off, 22.3 and 21.8 on),
+/// the picture was the same. The first run after turning it on makes every
+/// pipeline again (two minutes at 3.5 frames a second): off by default.
+pub fn table_root_cbvs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_ROOT_CBVS_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_ROOT_CBV").is_some_and(|v| v == "1"))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -434,6 +468,12 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
+    /// Constant buffers of tables read as root CBVs ([`table_root_cbvs`]):
+    /// the title's root parameter, the entry's dword in the table (`b<n>` in
+    /// [`TABLE_CBV_SPACE`], `n` from [`table_cbv_register`]), and whether the
+    /// shader reads the entry through the view heap as well (then the host
+    /// keeps it in its table too).
+    pub table_cbvs: Vec<(u8, u32, bool)>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
 }
@@ -1016,6 +1056,7 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        table_cbvs: l.table_cbvs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
@@ -1915,6 +1956,7 @@ mod tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
         };
         let file = |var: &str, stage| {
@@ -1927,6 +1969,7 @@ mod tests {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
                 root_indexed_views: Vec::new(),
             })
         };
@@ -2536,6 +2579,7 @@ mod tests {
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
+            table_cbvs: l.table_cbvs,
             root_indexed_views: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -2689,6 +2733,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                table_cbvs: l.table_cbvs,
                 root_indexed_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -3105,6 +3150,7 @@ mod barycentric_tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_indexed_views: Vec::new(),
         };
         validate(&vs);

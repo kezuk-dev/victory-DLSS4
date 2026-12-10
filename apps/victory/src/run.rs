@@ -90,6 +90,29 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     // `VICTORY_NATIVE_1080P=1` (VIctory-Fusion): the same patch for a
     // 1920x1080 output, for a 1080p screen; it goes before the 1440p ones.
+    // VIctory-Fusion: 1920x1080 at most, whatever a launcher or the F1 menu asked
+    // (`VICTORY_MAX_1080P=0` lets 1440p and the stock 4K back). On the Series X
+    // profile every output above 1080p (stock 3840x2160, 1440p, 1080p to 1440p)
+    // becomes the native 1920x1080 one; the Series S profile's output already is.
+    if matches!(console, Console::SeriesX) && std::env::var("VICTORY_MAX_1080P").as_deref() != Ok("0") {
+        let above = ["VICTORY_NATIVE_1440P", "VICTORY_RENDER_1080P"]
+            .into_iter()
+            .filter(|v| std::env::var(v).as_deref() == Ok("1"))
+            .collect::<Vec<_>>();
+        if std::env::var("VICTORY_NATIVE_1080P").as_deref() != Ok("1") {
+            println!(
+                "display        1920x1080 at most (VICTORY_MAX_1080P): {} becomes the native 1080p output",
+                if above.is_empty() { "the stock 3840x2160".to_owned() } else { above.join(" + ") }
+            );
+        }
+        // SAFETY: nothing else runs yet; the title and the display mode list
+        // read these later.
+        unsafe {
+            std::env::set_var("VICTORY_NATIVE_1080P", "1");
+            std::env::remove_var("VICTORY_NATIVE_1440P");
+            std::env::remove_var("VICTORY_RENDER_1080P");
+        }
+    }
     let native_1080p = std::env::var("VICTORY_NATIVE_1080P").as_deref() == Ok("1");
     let render_1080p = !native_1080p && std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p =
@@ -161,6 +184,16 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    // The detours the switches ask for in the title's own code (view distance, streamed memory budget),
+    // before anything of it runs.
+    #[cfg(windows)]
+    crate::game_hooks::install(&hash, image.base());
+    // The multiplayer client (F8 console): the build's name, and where the player is.
+    #[cfg(windows)]
+    crate::pose::install(&hash, image.base());
+    // What a server asks of the game (move the player, the time, the weather), on its task queue.
+    #[cfg(windows)]
+    crate::actions::install(&hash, image.base());
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {

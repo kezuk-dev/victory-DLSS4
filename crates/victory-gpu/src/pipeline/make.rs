@@ -563,15 +563,29 @@ fn workers() -> bool {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+                    use windows::Win32::System::Threading::*;
                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    let base = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                    // VIctory-Fusion: a pipeline a draw or dispatch has asked for (the frame waits
+                    // for it, up to `VICTORY_PIPELINE_WAIT_MS`, or goes without it) is made at the
+                    // title's own priority; those made ahead stay below it. At the lowest, under a
+                    // title that keeps every core busy, 100 to 154 asked pipelines took two minutes
+                    // to come (1 to 3 a second against 80 to 134 a second while it loads; run of
+                    // 2026-12-01 02:07): two minutes of dropped draws and waits at every new place
+                    // or cutscene. `VICTORY_PIPELINE_ASKED_NORMAL=0`: all at `base`, as before.
+                    let raise = std::env::var_os("VICTORY_PIPELINE_ASKED_NORMAL").is_none_or(|v| v != "0");
+                    let mut now = base;
                     // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
+                    let _ = unsafe { SetThreadPriority(GetCurrentThread(), base) };
                     loop {
                         let p = next(screens_only);
+                        let asked = raise && (p.screen || p.used.load(Ordering::Relaxed));
+                        let wanted = if asked { THREAD_PRIORITY_NORMAL } else { base };
+                        if wanted != now {
+                            // SAFETY: a plain call on our own thread.
+                            let _ = unsafe { SetThreadPriority(GetCurrentThread(), wanted) };
+                            now = wanted;
+                        }
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -581,7 +595,7 @@ fn workers() -> bool {
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
-                            super::library::save(false);
+                            super::library::save_aside();
                         }
                     }
                 });
@@ -610,7 +624,7 @@ fn drained() {
             "host pipelines all made"
         );
     }
-    super::library::save(false);
+    super::library::save_aside();
 }
 
 #[cfg(test)]

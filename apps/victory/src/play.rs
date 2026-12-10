@@ -102,10 +102,9 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
-    /// 1440: output and scene 2560x1440; 1080: output and scene 1920x1080,
-    /// for a 1080p screen; 1080to1440: scene 1920x1080 upscaled by the
-    /// title; 4k: the stock 3840x2160 output.
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
+    /// 1080: output and scene 1920x1080, for a 1080p screen. 1440,
+    /// 1080to1440 and 4k are taken as 1080 (1920x1080 at most).
+    #[arg(long, default_value = "1080", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
@@ -167,7 +166,10 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    // VIctory-Fusion: 1920x1080 at most. A size above it (an option, or a menu file saved
+    // before) is the native 1080p output; `run` holds to the same (VICTORY_MAX_1080P).
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
+    let res = if RESOLUTIONS.contains(&res) { "1080" } else { res };
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
@@ -432,7 +434,9 @@ mod tests {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
         }
         let get = |k: &str| s.get(k).map(String::as_str);
-        assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
+        // 1920x1080 at most: the 1440 asked is the native 1080p output
+        assert_eq!((get("VICTORY_NATIVE_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
+        assert_eq!(get("VICTORY_MENU_RES"), Some("1080"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
         // frame generation ready, off, with a little memory held back for it
@@ -479,7 +483,8 @@ mod tests {
         o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
-        assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
+        // 1080p to 1440p is above 1080p: the native 1080p output instead
+        assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1080P")), (None, Some("1")));
         // no DLSS, so no frame generation either
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
@@ -494,10 +499,13 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_NATIVE_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
         assert_eq!(get("VICTORY_MENU_RES"), Some("1080"));
-        // what the menu saved goes over it, and Series S has no picture size of its own
+        // a 1440p a menu file saved before is held to 1080p, and Series S has no picture size of its own
         let menu = parse_menu("VICTORY_MENU_RES=1440\r\n");
         let (s, _) = settings(&o, &menu, Some(Path::new("x")));
-        assert_eq!((s.get("VICTORY_NATIVE_1080P"), s.get("VICTORY_NATIVE_1440P").map(String::as_str)), (None, Some("1")));
+        assert_eq!((s.get("VICTORY_NATIVE_1080P").map(String::as_str), s.get("VICTORY_NATIVE_1440P")), (Some("1"), None));
+        let menu = parse_menu("VICTORY_MENU_RES=4k\r\n");
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_MENU_RES").map(String::as_str), Some("1080"));
         o.series_s = true;
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         assert!(!s.contains_key("VICTORY_NATIVE_1080P") && !s.contains_key("VICTORY_NATIVE_1440P"));

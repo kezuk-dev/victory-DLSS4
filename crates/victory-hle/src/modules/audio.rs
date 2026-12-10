@@ -28,6 +28,7 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+pub(crate) mod timing;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -422,6 +423,9 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        if slot.is_none() {
+            timing::VOICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
@@ -450,6 +454,7 @@ impl Xma {
         let Some(voice) = lock(&self.voices[index as usize]).take() else {
             return;
         };
+        timing::VOICES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -476,6 +481,11 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        // What the ring held as the title took (`timing`): from read to
+        // write, all of it when the decoder found it full.
+        let (write, before) = (context.field(0, 27, 5) % size, context.field(9, 0, 5) % size);
+        let held = if context.field(1, 31, 1) == 0 { size } else { (write + size - before) % size };
+        timing::take(size, held, blocks, slot.as_ref().is_none_or(|v| v.ended));
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -691,8 +701,11 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    timing::decoder_started();
                     loop {
+                        let began = timing::pass_began();
                         xma().pump();
+                        timing::pass_ended(began);
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
@@ -853,6 +866,9 @@ extern "system" fn submit(
     notification: u32,
 ) -> HRESULT {
     static SEEN: Mutex<u64> = Mutex::new(0);
+    if command != ADVANCE_XMA_READ {
+        timing::command();
+    }
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;
         tracing::info!(command, "first coprocessor command of this kind");

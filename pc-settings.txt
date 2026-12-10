@@ -65,3 +65,19 @@ VICTORY_MIP_BIAS=auto
 # Essayés et laissés de côté : les tampons du jeu sur la carte à partir de 1 Mo seulement
 # (15,5 fps), VICTORY_WC_BAR (moins de dessins : des objets en moins), VICTORY_EARLY_ALL
 # (26 000 pipelines faites au chargement : 5 fps), VICTORY_TEXTURE_STAGE_MS=8 (pareil).
+VICTORY_TEXTURE_CATCHUP=0
+#
+# Mesuré le 2026-12-08 sur la partie du joueur (Series S, DLSS Performance, sans génération d'images,
+# marche puis course, 150 s par essai ; %LOCALAPPDATA%\victory\file-essais-v2.txt) :
+# - la part de la carte pour les textures n'est plus réglée ici (75 % ici passait avant les modes) :
+#   scripts\play-fusion.ps1 la règle par mode. Sans génération d'images, 86 % : carte pleine pour les
+#   textures 1 fois sur 38 au lieu de 30 (presque plus de textures en attente, donc floues), 15,8 fps au
+#   lieu de 14,9, la plus longue image 133 ms au lieu de 510 ; 6,2 Go utilisés sur 7,2 de budget.
+#   Avec la génération d'images, 75 % comme avant (elle prend 1,5 à 2 Go de la carte).
+# - le jeu monte jusqu'à 20 textures par image en meilleure qualité au lieu de 5 : les textures se
+#   précisent plus vite, la plus longue image 115 ms au lieu de 510, même fps.
+VICTORY_TITLE_SETTINGS=max_tex_upgrades_per_frame=20
+# Essayés le même jour et laissés de côté (le processeur est la limite, pas la carte) :
+# distance de vue 0,7 et 0,5 (15,0 et 15,1 fps : rien, et des objets apparaissent plus tard), ombres
+# coupées (14,8), small_cull_threshold=4 (15,3 : dans le bruit, et des petits objets disparaissent),
+# DLSS Qualité (13,8 : plus lent ici), détail des textures 0,7 (15,6, pas moins de mémoire).

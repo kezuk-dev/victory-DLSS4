@@ -32,7 +32,7 @@ const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at % 4 == 0 && len % 4 == 0
+    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -105,11 +105,173 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// Whether a submission's sends cross the bus on the card's copy queue
+/// first, into a buffer in the card's memory of their own, and the drawing
+/// queue copies them from there (`VICTORY_SEND_STAGED=1`; off unless asked
+/// for).
+///
+/// Why: the card's drawing queue ran 26 ms of every 32 ms frame (timeline
+/// AC6), its submissions on the chain that each frame's present came out of,
+/// and the sends' 20 MB a frame (500 copies, 250,000 scattered words) were
+/// read from the PC's memory there, through the bus, with nothing beside
+/// them (5.4 ms of a captured frame's 30, `on_card`). On the copy queue they
+/// cross while the card draws the submissions ahead; the drawing queue waits
+/// for that (a fence, met long since as a rule) and copies within its own
+/// memory. The CPU writes the PC's memory as before.
+///
+/// The buffer is the submission's alone until it has run (as the memory),
+/// and only the copy queue writes it: nothing a later submission sends can
+/// reach an earlier one.
+fn staged() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !on_card() && std::env::var_os("VICTORY_SEND_STAGED").is_some_and(|v| v == "1"))
+}
+
+/// The copy queue the sends cross on ([`staged`]), its fence, and its lists
+/// with the value each was last sent under.
+struct Stager {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    sent: u64,
+    lists: std::collections::VecDeque<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+}
+
+// SAFETY: D3D12 objects, free-threaded.
+unsafe impl Send for Stager {}
+
+static STAGER: Mutex<Option<Stager>> = Mutex::new(None);
+
+/// Buffers in the card's memory the sends crossed into, given back with their
+/// submission's memory: (buffer, bytes).
+static STAGED_SPARE: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+
+/// At most this much of the card's memory is kept for [`staged`] sends.
+const STAGED_KEPT: u64 = 160 << 20;
+
+/// Since the last frame line: sends that crossed on the copy queue, their
+/// bytes, buffers made for them.
+pub(super) static STAGED_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn make_stager(host: &Host) -> Option<Stager> {
+    // SAFETY: plain object creation.
+    let made = unsafe {
+        (|| -> windows::core::Result<Stager> {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok(Stager { queue, fence, sent: 0, lists: std::collections::VecDeque::new() })
+        })()
+    };
+    match made {
+        Ok(stager) => {
+            tracing::info!("sends cross the bus on a copy queue of their own (VICTORY_SEND_STAGED)");
+            Some(stager)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no copy queue for the sends: they are read from the PC's memory on the drawing queue");
+            None
+        }
+    }
+}
+
+/// A buffer in the card's memory of `bytes` or more.
+fn staged_buffer(host: &Host, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+    {
+        let mut spare = STAGED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let fit = spare.iter().enumerate().filter(|(_, b)| b.1 >= bytes).min_by_key(|(_, b)| b.1).map(|(i, _)| i);
+        if let Some(i) = fit {
+            return Some(spare.swap_remove(i));
+        }
+    }
+    let size = bytes.max(2 << 20).next_power_of_two();
+    let buffer = host.uav_buffer(size)?;
+    name(&buffer, || "bytes a submission sends up, in the card's memory".into());
+    STAGED_STATS[2].fetch_add(1, Ordering::Relaxed);
+    Some((buffer, size))
+}
+
+/// The sends' first `bytes` of `memory` cross into a buffer in the card's
+/// memory on the copy queue: the buffer, its size, and the copy queue's fence
+/// with the value it reaches when they are there.
+fn stage(host: &Host, memory: &Memory, bytes: u64) -> Option<Staged> {
+    let (buffer, size) = staged_buffer(host, bytes)?;
+    let mut stager = STAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if stager.is_none() {
+        *stager = make_stager(host);
+    }
+    let Some(s) = stager.as_mut() else {
+        give_back_staged(buffer, size);
+        return None;
+    };
+    // SAFETY: a list whose last run the fence says is done, or a new one;
+    // live buffers, the range inside both.
+    let sent = unsafe {
+        (|| -> windows::core::Result<u64> {
+            let done = s.fence.GetCompletedValue();
+            let (allocator, list) = match s.lists.front() {
+                Some(&(value, ..)) if value <= done => {
+                    let (_, allocator, list) = s.lists.pop_front().expect("looked at");
+                    allocator.Reset()?;
+                    list.Reset(&allocator, None)?;
+                    (allocator, list)
+                }
+                _ => {
+                    let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                    let list: ID3D12GraphicsCommandList =
+                        host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    (allocator, list)
+                }
+            };
+            list.CopyBufferRegion(&buffer, 0, &memory.buffer, 0, bytes);
+            list.Close()?;
+            s.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            s.sent += 1;
+            s.queue.Signal(&s.fence, s.sent)?;
+            s.lists.push_back((s.sent, allocator, list));
+            Ok(s.sent)
+        })()
+    };
+    match sent {
+        Ok(value) => {
+            STAGED_STATS[0].fetch_add(1, Ordering::Relaxed);
+            STAGED_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+            Some(Staged { buffer, size, fence: s.fence.clone(), value })
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "sends could not cross on the copy queue: read from the PC's memory");
+            give_back_staged(buffer, size);
+            None
+        }
+    }
+}
+
+fn give_back_staged(buffer: ID3D12Resource, size: u64) {
+    let mut spare = STAGED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    spare.push((buffer, size));
+    spare.sort_by_key(|b| std::cmp::Reverse(b.1));
+    while spare.iter().map(|b| b.1).sum::<u64>() > STAGED_KEPT {
+        spare.remove(0);
+    }
+}
+
+/// Where a submission's sends crossed to ([`stage`]).
+struct Staged {
+    buffer: ID3D12Resource,
+    size: u64,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// With [`staged`]: the buffer in the card's memory they crossed into,
+    /// and its size, given back with this.
+    card: Option<(ID3D12Resource, u64)>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -156,11 +318,15 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        card: None,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    if let Some((buffer, size)) = memory.card.take() {
+        give_back_staged(buffer, size);
+    }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -184,6 +350,7 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    staged: Option<Staged>,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -249,8 +416,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
+    let staged = if staged() { stage(host, &memory, at) } else { None };
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, staged })
 }
 
 impl Own {
@@ -270,11 +438,14 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        // Where the bytes are read from: the card's own memory if they
+        // crossed there first ([`staged`], at the same offsets).
+        let source = self.staged.as_ref().map_or(&self.memory.buffer, |s| &s.buffer);
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -301,7 +472,7 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -322,8 +493,21 @@ impl Own {
         }
     }
 
-    /// The memory, to be kept until the submission has run.
+    /// Before the list [`Own::record`] recorded into goes to `queue`: if the
+    /// sends crossed on the copy queue, `queue` waits until they are there.
+    pub(super) fn wait_on(&self, queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
+        match &self.staged {
+            // SAFETY: live queue and fence.
+            Some(s) => unsafe { queue.Wait(&s.fence, s.value) },
+            None => Ok(()),
+        }
+    }
+
+    /// The memory, to be kept until the submission has run (with the buffer
+    /// in the card's memory the sends crossed into).
     pub(super) fn memory(self) -> Memory {
-        self.memory
+        let mut memory = self.memory;
+        memory.card = self.staged.map(|s| (s.buffer, s.size));
+        memory
     }
 }

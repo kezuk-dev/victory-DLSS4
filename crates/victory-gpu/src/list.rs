@@ -2207,14 +2207,21 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        barrier_census(count, groups);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
+    }
+    // Nothing before them to wait for: no wait of ours either.
+    #[cfg(windows)]
+    if count > 0 && skip_unsynced() && unsynced(count, groups) {
+        UNSYNCED_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
     }
     #[cfg(windows)]
     if count > 0
@@ -2228,7 +2235,148 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
+}
+
+/// One of the title's barrier groups as D3D12 lays it out
+/// (`D3D12_BARRIER_GROUP`): the kind (0 global, 1 texture, 2 buffer), how
+/// many barriers, and where they are.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BarrierGroup {
+    kind: u32,
+    count: u32,
+    barriers: *const u8,
+}
+
+/// The bytes of one barrier of each kind (`D3D12_GLOBAL_BARRIER`,
+/// `D3D12_TEXTURE_BARRIER`, `D3D12_BUFFER_BARRIER`). Each begins with its
+/// sync before and after, then its access before and after; a texture's
+/// layouts before and after follow.
+const BARRIER_BYTES: [usize; 3] = [16, 64, 40];
+
+/// `D3D12_BARRIER_SYNC_NONE`: nothing before the barrier to wait for.
+const SYNC_NONE: u32 = 0;
+
+/// The most groups, and barriers in a group, taken as the title's own: past
+/// these the call is not understood, and waits as all others do.
+const GROUPS_MOST: u32 = 64;
+const BARRIERS_MOST: u32 = 4096;
+
+/// The groups at `groups`, if they look as the title's would.
+fn barrier_groups_read(count: u32, groups: *const u8) -> Option<Vec<BarrierGroup>> {
+    if groups.is_null() || count > GROUPS_MOST {
+        return None;
+    }
+    (0..count as usize)
+        .map(|g| {
+            // SAFETY: the title's array of `count` groups.
+            let group = unsafe { groups.add(g * std::mem::size_of::<BarrierGroup>()).cast::<BarrierGroup>().read_unaligned() };
+            let fits = (group.kind as usize) < BARRIER_BYTES.len()
+                && group.count <= BARRIERS_MOST
+                && (group.count == 0 || !group.barriers.is_null());
+            fits.then_some(group)
+        })
+        .collect()
+}
+
+/// The barriers of the groups: kind, sync before and after, access before
+/// and after, layouts before and after (textures; else zero).
+fn barriers_in(groups: &[BarrierGroup]) -> impl Iterator<Item = [u32; 7]> + '_ {
+    groups.iter().flat_map(|group| {
+        let bytes = BARRIER_BYTES[group.kind as usize];
+        (0..group.count as usize).map(move |i| {
+            // SAFETY: the group's `count` barriers of `bytes` each.
+            let word = |k: usize| unsafe { group.barriers.add(i * bytes + 4 * k).cast::<u32>().read_unaligned() };
+            let (before, after) = if group.kind == 1 { (word(4), word(5)) } else { (0, 0) };
+            [group.kind, word(0), word(1), word(2), word(3), before, after]
+        })
+    })
+}
+
+/// Whether no barrier of the groups waits for anything before it
+/// ([`SYNC_NONE`]): a resource's first use, a layout set ahead of its use,
+/// a discard. A call not understood waits.
+fn unsynced(count: u32, groups: *const u8) -> bool {
+    barrier_groups_read(count, groups).is_some_and(|read| barriers_in(&read).all(|b| b[1] == SYNC_NONE))
+}
+
+/// Whether the title's barrier calls that wait for nothing before them
+/// record no wait of ours (`VICTORY_BARRIER_SKIP_UNSYNCED=1`; off unless
+/// given).
+///
+/// Each barrier call of the title's is one wait of ours for every earlier
+/// shader write: 882 a frame in play (run G2), and the card at its highest
+/// clock draws 50 of its 160 W, its 36 ms of work a frame (its own stamps,
+/// run E1) spread over some 6,300 commands. A barrier whose sync before is
+/// none orders nothing after anything: D3D12 itself waits for nothing there.
+/// The host keeps its textures' states itself, so a layout the barrier
+/// names is nothing to it either.
+fn skip_unsynced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_SKIP_UNSYNCED").is_some_and(|v| v == "1"))
+}
+
+/// Barrier calls left without a wait ([`skip_unsynced`]), since the start.
+static UNSYNCED_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostics: what the title's barrier calls are. Each shape of barrier
+/// is said once (the first 96), and every 20,000 calls how many wait for
+/// nothing before them, how many follow no unordered access, how many were
+/// not understood.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn barrier_census(count: u32, groups: *const u8) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// `D3D12_BARRIER_ACCESS_UNORDERED_ACCESS`.
+    const UNORDERED: u32 = 0x10;
+    /// Calls, of them waiting for nothing, after no unordered access, not
+    /// understood.
+    static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SEEN: std::sync::Mutex<Vec<[u32; 7]>> = std::sync::Mutex::new(Vec::new());
+    let calls = CALLS[0].fetch_add(1, Relaxed) + 1;
+    match barrier_groups_read(count, groups) {
+        None => {
+            CALLS[3].fetch_add(1, Relaxed);
+        }
+        Some(read) => {
+            let barriers: Vec<[u32; 7]> = barriers_in(&read).collect();
+            if barriers.iter().all(|b| b[1] == SYNC_NONE) {
+                CALLS[1].fetch_add(1, Relaxed);
+            }
+            // Access before named, and none of it unordered (common, zero,
+            // may be anything).
+            if barriers.iter().all(|b| b[3] != 0 && b[3] & UNORDERED == 0) {
+                CALLS[2].fetch_add(1, Relaxed);
+            }
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for b in barriers {
+                if seen.len() < 96 && !seen.contains(&b) {
+                    seen.push(b);
+                    tracing::info!(
+                        kind = b[0],
+                        sync_before = format_args!("{:#x}", b[1]),
+                        sync_after = format_args!("{:#x}", b[2]),
+                        access_before = format_args!("{:#x}", b[3]),
+                        access_after = format_args!("{:#x}", b[4]),
+                        layout_before = b[5],
+                        layout_after = b[6],
+                        groups = count,
+                        "a barrier of the title's (0 global, 1 texture, 2 buffer)"
+                    );
+                }
+            }
+        }
+    }
+    if calls.is_multiple_of(20_000) {
+        tracing::info!(
+            "the title's barrier calls so far: {calls}, {} waiting for nothing before them ({} left without a wait of ours, \
+             VICTORY_BARRIER_SKIP_UNSYNCED), {} after no unordered access, {} not understood",
+            CALLS[1].load(Relaxed),
+            UNSYNCED_SKIPPED.load(Relaxed),
+            CALLS[2].load(Relaxed),
+            CALLS[3].load(Relaxed)
+        );
+    }
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2451,6 +2599,37 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn a_barrier_call_waits_for_nothing_only_when_none_of_its_barriers_does() {
+        let at = |g: &BarrierGroup| std::ptr::from_ref(g).cast::<u8>();
+        // Global barriers: the first syncs on nothing before it, the second
+        // after compute.
+        let globals: [u32; 8] = [0, 0x80, 0x8000_0000, 0x10, 0x80, 0x80, 0x10, 0x80];
+        let first = BarrierGroup { kind: 0, count: 1, barriers: globals.as_ptr().cast() };
+        assert!(unsynced(1, at(&first)));
+        let both = BarrierGroup { kind: 0, count: 2, barriers: globals.as_ptr().cast() };
+        assert!(!unsynced(1, at(&both)));
+        // Two groups: the second waits, so the call does.
+        let pair = [first, both];
+        assert!(!unsynced(2, pair.as_ptr().cast()));
+        // A texture barrier is 64 bytes, its layouts after the accesses.
+        let mut texture = [0u32; 32];
+        (texture[2], texture[3], texture[5]) = (0x8000_0000, 0x80, 3);
+        (texture[16], texture[18]) = (0x40, 0x8);
+        let textures = BarrierGroup { kind: 1, count: 2, barriers: texture.as_ptr().cast() };
+        let read = barrier_groups_read(1, at(&textures)).unwrap();
+        assert_eq!(
+            barriers_in(&read).collect::<Vec<_>>(),
+            vec![[1, 0, 0, 0x8000_0000, 0x80, 0, 3], [1, 0x40, 0, 0x8, 0, 0, 0]]
+        );
+        // Not understood: an unknown kind, too many, none at all.
+        let odd = BarrierGroup { kind: 7, count: 1, barriers: globals.as_ptr().cast() };
+        assert!(!unsynced(1, at(&odd)));
+        let many = BarrierGroup { kind: 0, count: BARRIERS_MOST + 1, barriers: globals.as_ptr().cast() };
+        assert!(!unsynced(1, at(&many)));
+        assert!(!unsynced(1, std::ptr::null()));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

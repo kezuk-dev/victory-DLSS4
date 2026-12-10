@@ -110,7 +110,9 @@ impl Asked {
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
-            hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
+            // (Not with a gamma on the picture: the colour without the interface would differ from it everywhere,
+            // and frame generation would take all of it for the interface.)
+            hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0") && (crate::host::gamma() - 1.0).abs() < 0.005,
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
         })
     }
@@ -296,6 +298,10 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
+/// Presents with frame generation off since the start, and their count when it was let go of for
+/// want of memory (`u64::MAX`: never).
+static FG_OFF_ALL: AtomicU64 = AtomicU64::new(0);
+static RELEASED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
@@ -459,6 +465,32 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
+    // VIctory-Fusion: what Streamline says again at every frame or present is
+    // told the first time, then at the 2nd, 4th, 8th... with the count. One run
+    // of 2026-11-30 logged 18,000 of these lines, each through the pipe to the
+    // launcher's console and log.
+    const REPEATED: [&str; 6] = [
+        "Exceeded VRAM budget",
+        "Frame rate over",
+        "Failed to find global tag",
+        "greater than DLSS-G supported",
+        "Couldn't lock the mu",
+        "FC feedback",
+    ];
+    if let Some(i) = REPEATED.iter().position(|p| text.contains(p)) {
+        static SEEN: [AtomicU64; REPEATED.len()] = [const { AtomicU64::new(0) }; REPEATED.len()];
+        let n = SEEN[i].fetch_add(1, Relaxed) + 1;
+        if !n.is_power_of_two() {
+            tracing::debug!(target: "streamline", "{text}");
+            return;
+        }
+        match kind {
+            abi::LOG_ERROR => tracing::error!(target: "streamline", times = n, "{text}"),
+            abi::LOG_WARN => tracing::warn!(target: "streamline", times = n, "{text}"),
+            _ => tracing::debug!(target: "streamline", "{text}"),
+        }
+        return;
+    }
     match kind {
         abi::LOG_ERROR => tracing::error!(target: "streamline", "{text}"),
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
@@ -1096,7 +1128,18 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    if code != 0 {
+    // 39, "warning: out of VRAM": Streamline's `slEvaluateFeatureInternal` records the
+    // evaluation first and only then, finding the card's budget used up, turns `eOk` into
+    // this warning (sl.common/commonInterface.cpp). The upscaling IS in the list: taking it
+    // for a failure left the output unmarked as written (a stale picture on an 8 GB card,
+    // 18,593 times in one run, where this layer fills the card up to its budget on purpose).
+    if code == 39 {
+        static OUT_OF_VRAM: AtomicU64 = AtomicU64::new(0);
+        let n = OUT_OF_VRAM.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(times = n, "DLSS: recorded with the card's memory at its budget (Streamline's out-of-VRAM warning)");
+        }
+    } else if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
     if let Some(began) = began {
@@ -1497,9 +1540,40 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, captured: Captured)
     if every > 0 {
         static PRESENTS: AtomicU32 = AtomicU32::new(0);
         let n = PRESENTS.fetch_add(1, Relaxed);
-        if n % every == 0 {
+        if n.is_multiple_of(every) {
             set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
         }
+    }
+    // Let go of for want of memory ([`release_after`]): off without keeping its resources, which
+    // Streamline then frees; off from here on until it is asked for again.
+    if FG_RELEASE_ASKED.swap(false, Relaxed) && calls.framegen_on {
+        let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        options.num_frames_to_generate = 1;
+        options.flags = 0;
+        options.num_back_buffers = 2;
+        options.color_width = planes.size[0];
+        options.color_height = planes.size[1];
+        options.on_error_callback = Some(present_error);
+        // Off without `DLSSG_RETAIN_RESOURCES_WHEN_OFF`: Streamline lets go of what it made (once
+        // its own work on them has run); the card's use is logged 240 presents on to show it.
+        // SAFETY: filled options for viewport 0, on the presenting thread.
+        let off = unsafe { set_options(&viewport, &options) };
+        RELEASED_AT.store(FG_OFF_ALL.load(Relaxed), Relaxed);
+        calls.framegen_on = false;
+        calls.framegen_times = 0;
+        FG_PER.store(1, Relaxed);
+        FG_WANTED.store(0, Relaxed);
+        FG_RELEASED.store(true, Relaxed);
+        FG_BARREN.store(0, Relaxed);
+        let memory = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
+        tracing::warn!(
+            frame,
+            presents_without = release_after(),
+            budget_mb = memory[0] >> 20,
+            used_mb = memory[1] >> 20,
+            off = abi::result_name(off),
+            "DLSS Frame Generation let go of: on, it showed no generated frame for that many presents with the card's memory at its budget; its memory goes back to the textures (the F1 menu turns it on again)"
+        );
     }
     let wanted = framegen_wanted();
     let on = on && wanted != 0;
@@ -1508,9 +1582,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, captured: Captured)
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
-        let mut generated = wanted.max(2) - 1;
-        if on
-            && generated > 1
+        // Off: one generated frame, the default. Streamline checks the count even in an
+        // `eOff` request; the 3 left from a 4X asked on an RTX 40 (most 1) was refused
+        // ("invalid state") at every present, so frame generation never went off.
+        let mut generated = if on { wanted.max(2) - 1 } else { 1 };
+        if generated > 1
             && let Some(get_state) = functions.dlssg_get_state
         {
             let mut state = abi::DlssgState::default();
@@ -1564,6 +1640,14 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, captured: Captured)
         }
     } else {
         FG_OFF.fetch_add(1, Relaxed);
+        // What its letting go gave back.
+        let offs = FG_OFF_ALL.fetch_add(1, Relaxed) + 1;
+        if FG_RELEASED.load(Relaxed)
+            && offs == RELEASED_AT.load(Relaxed).saturating_add(240)
+            && let Some(host) = crate::host::host()
+        {
+            host.log_video_memory("240 presents after frame generation was let go of for want of memory");
+        }
     }
     drop(calls);
     mark(abi::PRESENT_START);
@@ -1647,12 +1731,69 @@ pub(crate) fn framegen_live() -> bool {
 /// from the next present on.
 pub(crate) fn set_framegen(times: u32) {
     FG_WANTED.store(if times == 0 { 0 } else { times.clamp(2, 6) }, Relaxed);
+    if times != 0 {
+        // Asked again after it was let go for want of memory: made anew.
+        FG_RELEASED.store(false, Relaxed);
+        FG_BARREN.store(0, Relaxed);
+    }
     tracing::info!(times, "DLSS Frame Generation: asked from the settings menu");
+}
+
+/// Frame generation was let go of for want of the card's memory ([`barren`]): turned off without
+/// keeping its resources, which Streamline freed. The texture queue's line is then that of a run
+/// without it (`crate::resource::room_line`). Asking for it again (the F1 menu) clears this.
+static FG_RELEASED: AtomicBool = AtomicBool::new(false);
+/// To be let go of at the next present.
+static FG_RELEASE_ASKED: AtomicBool = AtomicBool::new(false);
+/// Presents in a row with it on and no generated frame.
+static FG_BARREN: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn framegen_released() -> bool {
+    FG_RELEASED.load(Relaxed)
+}
+
+/// Presents in a row with frame generation on, no generated frame and the card's memory at its
+/// budget, after which frame generation is let go of (`VICTORY_FG_RELEASE_PRESENTS`, 300, some
+/// twenty seconds; 0: never).
+///
+/// In the user's play of 2026-12-05 (RTX 4060 Ti 8 GB, frame generation x2, Palmetto) the card's
+/// use went past its budget at 15:19 (Streamline's out-of-VRAM warning at every frame from 15:21);
+/// from 15:22 frame generation showed no generated frame at all for the 27 minutes left, every
+/// switch on answered "39, out of VRAM", and it held its 1.5 to 2 GB all the same: the texture
+/// queue's line fell to the 80 % kept for it (it no longer generated), new textures waited (the
+/// textures that did not load), and the card's use, 7.2 to 7.7 GB of a budget of 7.1, was paged
+/// (the frames fell from 18 to 7 a second). Its memory given back, the textures have it.
+fn release_after() -> u32 {
+    static AFTER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| std::env::var("VICTORY_FG_RELEASE_PRESENTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300))
+}
+
+/// After a present with frame generation on that showed `shown` frames: the presents in a row
+/// without a generated one, and whether to look at the card's memory now (at `after`, then every
+/// 60 presents).
+fn barren(before: u32, shown: u32, after: u32) -> (u32, bool) {
+    if after == 0 || shown > 1 {
+        return (0, false);
+    }
+    let n = before.saturating_add(1);
+    (n, n >= after && (n - after).is_multiple_of(60))
+}
+
+/// Whether the card's use is at its budget: 97 % of it or more.
+fn at_budget([budget, used, ..]: [u64; 4]) -> bool {
+    u128::from(used) * 100 >= u128::from(budget) * 97
 }
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
     FG_PER.load(Relaxed).max(1)
+}
+
+/// Whether frame generation showed generated frames at the last present:
+/// its resources are made, and the card's use counts them
+/// (`crate::resource::room_line`).
+pub(crate) fn framegen_generating() -> bool {
+    FG_PER.load(Relaxed) > 1
 }
 
 /// After our swap chain's Present: the frame's last marker, the next
@@ -1682,6 +1823,15 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            // On, showing nothing it made, the card at its budget: let go of at the next present.
+            let (n, look) = barren(FG_BARREN.load(Relaxed), state.num_frames_actually_presented, release_after());
+            FG_BARREN.store(n, Relaxed);
+            if look
+                && !CHECKING.load(Relaxed)
+                && crate::host::host().and_then(|h| h.video_memory()).is_some_and(at_budget)
+            {
+                FG_RELEASE_ASKED.store(true, Relaxed);
+            }
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
@@ -2010,5 +2160,35 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// Frame generation on and showing nothing it made is let go of after `after` presents in a row,
+    /// the card's memory looked at then and every 60 presents; a generated frame starts the count
+    /// again; 0 never lets it go.
+    #[test]
+    fn frame_generation_that_shows_nothing_at_the_budget_is_let_go_of() {
+        let mut n = 0;
+        let mut looks = Vec::new();
+        for present in 1..=430 {
+            let (next, look) = barren(n, 0, 300);
+            n = next;
+            if look {
+                looks.push(present);
+            }
+        }
+        assert_eq!(looks, [300, 360, 420]);
+        assert_eq!(barren(299, 2, 300), (0, false));
+        assert_eq!(barren(299, 1, 300), (300, true));
+        assert_eq!(barren(299, 0, 0), (0, false));
+        // At the budget: 97 % of it in use or more.
+        let gb = 1u64 << 30;
+        assert!(at_budget([7 * gb, 7 * gb, 0, 0]));
+        assert!(at_budget([100 * gb, 97 * gb, 0, 0]));
+        assert!(!at_budget([100 * gb, 96 * gb, 0, 0]));
     }
 }

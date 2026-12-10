@@ -14,8 +14,12 @@ use anyhow::{Context, Result, bail};
 const MAX_FILE_SIZE: usize = 640 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
+// Source we write in other languages, still held to the size, text and
+// encoded-run checks: "cs" (the Vyron launcher, launcher/), "lua" (example
+// server extensions) and "html" (the server's map page).
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs", "lua",
+    "html",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

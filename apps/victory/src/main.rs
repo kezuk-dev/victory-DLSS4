@@ -3,10 +3,16 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod actions;
 mod census;
+#[cfg(windows)]
+mod game_hooks;
 mod inspect;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod pose;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -20,6 +26,31 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The process's allocator: mimalloc, whose per-thread heaps keep the
+/// submitting thread, the recording threads and the helpers from going
+/// through the system heap (`RtlAllocateHeap`, `RtlSizeHeap`,
+/// `RtlFreeHeap`: some 4-5 ms a frame of the submitting thread's 38 ms of
+/// computing in profile 170). It replaces no `malloc`: only what goes
+/// through Rust's global allocator comes from it; the title's CRT
+/// `malloc`, its virtual memory, the graphics runtime and the driver keep
+/// the system's heaps, and no block is freed by an allocator other than
+/// its own. Freed pages go back to Windows after `MIMALLOC_PURGE_DELAY`
+/// (1 s by default). From larp (feb3edc, #2100).
+#[cfg(not(any(all(windows, feature = "diagnostics"), feature = "system-heap")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// `--features system-heap`: the system's heap, as before mimalloc.
+#[cfg(all(feature = "system-heap", not(all(windows, feature = "diagnostics"))))]
+#[global_allocator]
+static HEAP: std::alloc::System = std::alloc::System;
+
+/// Diagnostics builds count every block of ours on its way to mimalloc
+/// (`victory_gpu`'s memory lines).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: victory_gpu::Counting<mimalloc::MiMalloc> = victory_gpu::Counting(mimalloc::MiMalloc);
+
 #[derive(Parser)]
 #[command(
     name = "victory",
@@ -31,6 +62,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once at start: the size of its largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.

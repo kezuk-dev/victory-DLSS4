@@ -29,6 +29,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
+use super::hud::{self, Align, Canvas, Face, Fonts, Hud, Slot, font, theme};
 use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
@@ -68,8 +69,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_KBM_GTA", label: "GTA PC KEYS (SHIFT, SPACE, F...)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080", "1920X1080 (1080P)"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1080", "1920X1080 (1080P, MOST)")], live: false },
     // The layer's switches.
+    Item { var: "VICTORY_PRECOMPILED", label: "PRECOMPILED SHADERS", values: &[("", "OFF (CORRECT PICTURE)"), ("compute", "COMPUTE ONLY (TEST)"), ("1", "ALL (TEST: WASHED OUT)")], live: false },
     Item { var: "VICTORY_MIP_BIAS", label: "TEXTURE DETAIL (DLSS)", values: &[("auto", "FULL (AS NATIVE)"), ("", "AS THE GAME ASKS")], live: false },
     Item { var: "VICTORY_ANISOTROPY", label: "TEXTURE FILTERING", values: &[("16", "16X ANISOTROPIC"), ("8", "8X ANISOTROPIC"), ("", "AS THE GAME ASKS")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
@@ -111,22 +113,147 @@ fn fps_line_on() -> &'static AtomicBool {
 
 /// That line: the frames rendered a second and, while frame generation shows more, those shown.
 fn fps_line() -> Option<String> {
-    if !fps_line_on().load(Ordering::Relaxed) {
-        return None;
-    }
-    // The stats panel has that corner (F3), and says the same.
-    if super::panel::shown().load(Ordering::Relaxed) {
-        return None;
-    }
-    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
-    if fps <= 0.0 {
-        return None;
-    }
-    Some(match crate::streamline::shown_per_frame() {
+    let (fps, per) = fps_now()?;
+    Some(match per {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
     })
 }
+
+/// The frames rendered a second and how many are shown for each, when the line is to be shown.
+fn fps_now() -> Option<(f64, u32)> {
+    if !fps_line_on().load(Ordering::Relaxed) {
+        return None;
+    }
+    // The stats panel has that corner (F3), and says the same; the keys menu covers it.
+    if super::panel::shown().load(Ordering::Relaxed) || crate::KEYS_MENU_OPEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+    (fps > 0.0).then(|| (fps, crate::streamline::shown_per_frame().max(1)))
+}
+
+/// A number the French way (a comma), with `decimals` after it.
+pub(super) fn fr(x: f64, decimals: usize) -> String {
+    format!("{x:.decimals$}").replace('.', ",")
+}
+
+/// An item's name in the pause menu's look.
+fn label_fr(item: &Item) -> &'static str {
+    match item.var {
+        "VICTORY_MENU_DLSS" => "DLSS",
+        "VICTORY_MENU_FRAMEGEN" => "Génération d'images",
+        "VICTORY_MENU_FPS" => "Limite d'images par seconde",
+        "VICTORY_FPS_LINE" => "Images par seconde en haut",
+        "VICTORY_PANEL" => "Statistiques (F3)",
+        "VICTORY_FULLSCREEN" => "Plein écran sans bordure",
+        "VICTORY_MOUSE_CAPTURE" => "Souris capturée",
+        "VICTORY_KBM_GTA" => "Touches GTA PC (menu F2)",
+        "VICTORY_IME_ENGLISH" => "Clavier anglais pour le jeu",
+        "VICTORY_MENU_CONSOLE" => "Console",
+        "VICTORY_MENU_RES" => "Image en Series X",
+        "VICTORY_PRECOMPILED" => "Shaders précompilés",
+        "VICTORY_MIP_BIAS" => "Détail des textures (DLSS)",
+        "VICTORY_ANISOTROPY" => "Filtrage des textures",
+        "VICTORY_DLSS_PRESET" => "Modèle du DLSS",
+        "VICTORY_AMBIENT" => "Estimation de la lumière",
+        "VICTORY_AMBIENT_SPECULAR" => "Estimation des reflets",
+        "VICTORY_AMBIENT_AIR" => "Limite du brouillard",
+        "VICTORY_BVH_BUILDER" => "Ray tracing (lent, cassé)",
+        "VICTORY_WATER_LIGHT" => "Lumière de l'eau",
+        "VICTORY_LEAVE_OUT" => "Brume de chaleur et décals",
+        "VICTORY_EARLY_DEPTH" => "Test de profondeur précoce",
+        "VICTORY_WC_NO_BACK" => "Sauter les grosses recopies",
+        "VICTORY_SOFT_VIEWS" => "Vues souples (coupes sans gel)",
+        "VICTORY_TEXTURE_NO_WAIT" => "Textures sans attente",
+        "VICTORY_RELAY" => "Relais (vitesse, triangles)",
+        "VICTORY_CARD_STEPS" => "Étapes sur la carte",
+        "VICTORY_INDIRECT_BATCH" => "Lots indirects",
+        "VICTORY_CARD_BUFFERS_MIN_KB" => "Comparaisons sur la carte dès (Ko)",
+        "VICTORY_PORT_CONSTANTS" => "Tas de constantes en place",
+        _ => item.label,
+    }
+}
+
+/// A value's words in French.
+fn value_fr(shown: &str) -> String {
+    let fixed = match shown {
+        "ON" => "Oui",
+        "OFF" => "Non",
+        "QUALITY" => "Qualité",
+        "BALANCED" => "Équilibré",
+        "PERFORMANCE" => "Performance",
+        "DLAA (NATIVE)" => "DLAA (natif)",
+        "NONE" => "Aucune",
+        "30 (THE GAME)" => "30 (celle du jeu)",
+        "6X (MOST)" => "6x (le plus)",
+        "SERIES X" => "Series X",
+        "SERIES S (FASTER)" => "Series S (plus rapide)",
+        "1920X1080 (1080P, MOST)" => "1920x1080 (le plus)",
+        "OFF (CORRECT PICTURE)" => "Non (image juste)",
+        "COMPUTE ONLY (TEST)" => "Calcul seul (essai)",
+        "ALL (TEST: WASHED OUT)" => "Tous (essai : délavé)",
+        "FULL (AS NATIVE)" => "Complet (comme natif)",
+        "AS THE GAME ASKS" => "Comme le jeu le demande",
+        "16X ANISOTROPIC" => "Anisotrope 16x",
+        "8X ANISOTROPIC" => "Anisotrope 8x",
+        "DEFAULT" => "Par défaut",
+        "OFF (NO DARK BLOCKS)" => "Non (sans blocs sombres)",
+        "ON (GREEN, DARK BLOCKS)" => "Oui (vert, blocs sombres)",
+        "LEFT OUT" => "Retirées",
+        "RUN (SLOWER, SMEARS)" => "Gardées (plus lent)",
+        "0 OFF" => "0 (non)",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return fixed.to_owned();
+    }
+    // "2X" and the like: a small x.
+    match shown.strip_suffix('X') {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => format!("{n}x"),
+        _ => shown.to_owned(),
+    }
+}
+
+/// The menu's notes in French.
+fn note_fr(note: &str) -> &str {
+    match note {
+        "NO SETTINGS FILE: START WITH VICTORY PLAY" => "Pas de fichier de réglages : lance le jeu par le lanceur.",
+        "SAVED. APPLIES AT THE NEXT START" => "Enregistré. Compte au prochain lancement.",
+        "COULD NOT SAVE THE SETTINGS FILE" => "Le fichier de réglages n'a pas pu être écrit.",
+        "SAVED. START THE LAUNCHER AGAIN YOURSELF" => "Enregistré. Relance le jeu toi-même.",
+        "SAVED, BUT THE RESTART FAILED" => "Enregistré, mais la relance a échoué.",
+        "RESET. PLAY DEFAULTS AT THE NEXT START" => "Remis à zéro : les réglages du lanceur au prochain lancement.",
+        other => other,
+    }
+}
+
+/// The frame-rate line in the pause menu's look: a slate pill with the logo's pink at its left, the frames
+/// rendered a second and, with frame generation, those shown. As wide as the longest it can be, so that
+/// its texture is made once.
+fn fps_picture(fonts: &mut Fonts, k: f32, (fps, per): (f64, u32)) -> Canvas {
+    let mut c = Canvas::new((520.0 * k) as u32, (46.0 * k) as u32);
+    let big = font(Face::Narrow, 26.0 * k, 400);
+    let small = font(Face::Ui, 17.0 * k, 400);
+    let main = format!("{} FPS", fr(fps, 1));
+    let extra = (per > 1).then(|| format!("{} affichées · génération {per}x", fr(fps * f64::from(per), 1)));
+    let (mw, mh) = fonts.measure(&main, big);
+    let ew = extra.as_ref().map_or(0.0, |e| fonts.measure(e, small).0 + 18.0 * k);
+    let h = 40.0 * k;
+    c.rect(0.0, 0.0, (mw + ew + 34.0 * k).min(c.w as f32), h, 8.0 * k, theme::PANEL.alpha(0.92));
+    c.rect(0.0, 0.0, 5.0 * k, h, 2.5 * k, theme::ACCENT);
+    c.text(fonts, 18.0 * k, (h - mh) / 2.0, &main, big, theme::TEXT, Align::Left);
+    if let Some(e) = extra {
+        let (_, eh) = fonts.measure(&e, small);
+        c.text(fonts, 18.0 * k + mw + 16.0 * k, (h - eh) / 2.0, &e, small, theme::DIM, Align::Left);
+    }
+    c
+}
+
+/// The width of the side panel, in pixels of a 1080-line picture.
+pub(super) const PANEL_W: f32 = 700.0;
+
+const ACTIONS_FR: [&str; 4] = ["Enregistrer et relancer maintenant", "Enregistrer pour le prochain lancement", "Tout remettre par défaut", "Fermer"];
 
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
@@ -267,6 +394,9 @@ pub(super) struct Menu {
     painted: Option<String>,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The frame-rate line drawn in the pause menu's look, and whether the menu was open at the last paint.
+    fancy_fps: Option<(f64, u32)>,
+    fancy_open: bool,
 }
 
 impl Menu {
@@ -278,7 +408,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, fancy_fps: None, fancy_open: false }
     }
 
     fn open() -> bool {
@@ -389,6 +519,22 @@ impl Menu {
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
     fn restart(&mut self) {
         use std::os::windows::process::CommandExt;
+        // Started by the launcher (Vyron.exe): it starts the game again itself when this run ends, with
+        // its loading screen, no console of ours. The file it named says so.
+        if let Some(marker) = std::env::var_os("VICTORY_LAUNCHER_RESTART") {
+            match std::fs::write(&marker, get("VICTORY_MENU_ARGS")) {
+                Ok(()) => {
+                    tracing::info!(marker = %std::path::Path::new(&marker).display(), "settings menu: the launcher starts the game again");
+                    // SAFETY: this process, with nothing of its own left to save (as below).
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                        TerminateProcess(GetCurrentProcess(), 0);
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => tracing::warn!(error = %e, "settings menu: the launcher's restart file not written; a console starts it"),
+            }
+        }
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
@@ -470,6 +616,113 @@ impl Menu {
         }
     }
 
+    /// Puts the menu (open) or the frame-rate line (closed) on the picture this frame, in the pause
+    /// menu's look ([`super::hud`]).
+    pub(super) fn paint(&mut self, hud: &mut Hud, host: &Host, (width, height): (u32, u32)) {
+        let open = Self::open();
+        let k = hud::scale(height);
+        if std::mem::replace(&mut self.fancy_open, open) != open {
+            self.changed = true;
+        }
+        // `VICTORY_HUD_RAMP=1`: eleven opaque greys, 0 to 1, and red, green and blue at 0.5, to measure what the
+        // picture's way to the screen does to a stored value.
+        if std::env::var_os("VICTORY_HUD_RAMP").is_some_and(|v| v == "1") {
+            if !hud.keep(Slot::Fps, (100, 100)) {
+                let mut c = Canvas::new(1400, 100);
+                for i in 0..14 {
+                    let colour = match i {
+                        0..=10 => hud::Colour([i as f32 / 10.0, i as f32 / 10.0, i as f32 / 10.0, 1.0]),
+                        11 => hud::Colour([0.5, 0.0, 0.0, 1.0]),
+                        12 => hud::Colour([0.0, 0.5, 0.0, 1.0]),
+                        _ => hud::Colour([0.0, 0.0, 0.5, 1.0]),
+                    };
+                    c.rect(i as f32 * 100.0, 0.0, 100.0, 100.0, 0.0, colour);
+                }
+                hud.put(host, Slot::Fps, &c, (100, 100));
+            }
+            return;
+        }
+        if !open {
+            let Some(now) = fps_now() else { return };
+            let at = ((14.0 * k) as i32, (14.0 * k) as i32);
+            if self.fancy_fps == Some(now) && hud.keep(Slot::Fps, at) {
+                return;
+            }
+            self.fancy_fps = Some(now);
+            let Some(fonts) = hud.fonts.as_mut() else { return };
+            let picture = fps_picture(fonts, k, now);
+            hud.put(host, Slot::Fps, &picture, at);
+            return;
+        }
+        // The hints at the foot of our side panel (the game puts none there), their right end at its edge.
+        let _ = width;
+        let hints_at = ((PANEL_W - 1224.0) * k) as i32;
+        let hints_at = (hints_at, (height as f32 - 80.0 * k) as i32);
+        if !std::mem::take(&mut self.changed) && hud.keep(Slot::Menu, (0, 0)) && hud.keep(Slot::Hints, hints_at) {
+            return;
+        }
+        let Some(fonts) = hud.fonts.as_mut() else { return };
+        let picture = self.picture(fonts, k, height);
+        let hints = hud::hints(fonts, k, &[("Choisir", &["↑", "↓"]), ("Changer", &["←", "→"]), ("Valider", &["Entrée"]), ("Fermer", &["F1"])]);
+        hud.put(host, Slot::Menu, &picture, (0, 0));
+        hud.put(host, Slot::Hints, &hints, hints_at);
+    }
+
+    /// The side panel of the settings.
+    fn picture(&self, fonts: &mut Fonts, k: f32, height: u32) -> Canvas {
+        let mut c = Canvas::new((PANEL_W * k) as u32, height);
+        let h = height as f32;
+        let mut y = hud::side_panel(&mut c, fonts, k, "\u{E713}", "RÉGLAGES", "Point rose : appliqué tout de suite · jaune : au prochain lancement");
+        let row = 40.0 * k;
+        let bottom = h - 160.0 * k;
+        let total = ITEMS.len() + ACTIONS.len();
+        let fit = (((bottom - y) / row) as usize).max(4);
+        let first = self.at.saturating_sub(fit / 2).min(total.saturating_sub(fit));
+        let top = y;
+        let label = font(Face::Ui, 19.0 * k, 400);
+        let label_picked = font(Face::Ui, 19.0 * k, 600);
+        let value = font(Face::Ui, 18.0 * k, 600);
+        let right = c.w as f32 - 48.0 * k;
+        for i in first..(first + fit).min(total) {
+            let picked = i == self.at;
+            if i == ITEMS.len() {
+                c.rect(40.0 * k, y + 2.0 * k, c.w as f32 - 80.0 * k, k, 0.0, theme::DIM.alpha(0.35));
+            }
+            if picked {
+                hud::picked_bar(&mut c, k, y + 3.0 * k, row - 6.0 * k);
+            }
+            let ink = if picked { theme::ON_BAR } else { theme::TEXT };
+            let mid = y + row / 2.0;
+            let (what, f) = match ITEMS.get(i) {
+                Some(item) => (label_fr(item), if picked { label_picked } else { label }),
+                None => (ACTIONS_FR[i - ITEMS.len()], if picked { label_picked } else { label }),
+            };
+            let (_, th) = fonts.measure(what, f);
+            c.text(fonts, 44.0 * k, mid - th / 2.0, what, f, ink, Align::Left);
+            if let Some(item) = ITEMS.get(i) {
+                let v = &self.values[i];
+                let words = index_of(item, v).map_or_else(|| v.clone(), |n| value_fr(item.values[n].1));
+                let words = if words.is_empty() { "Par défaut".to_owned() } else { words };
+                let shown = format!("‹  {words}  ›");
+                let (_, vh) = fonts.measure(&shown, value);
+                let changed = *v != self.started[i];
+                let x = if changed {
+                    let dot = if live(item) { theme::ACCENT } else { theme::WARN };
+                    c.rect(right - 10.0 * k, mid - 5.0 * k, 10.0 * k, 10.0 * k, 5.0 * k, dot);
+                    right - 20.0 * k
+                } else {
+                    right
+                };
+                c.text(fonts, x, mid - vh / 2.0, &shown, value, if picked { theme::ON_BAR } else { theme::TEXT }, Align::Right);
+            }
+            y += row;
+        }
+        hud::scroll_bar(&mut c, k, top, bottom, first, fit, total);
+        let note = if self.note.is_empty() { "Enregistré dans victory-settings.txt." } else { note_fr(&self.note) };
+        c.text(fonts, 40.0 * k, h - 140.0 * k, note, font(Face::Ui, 18.0 * k, 600), theme::ACCENT, Align::Left);
+        c
+    }
+
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
         if self.failed {
@@ -539,13 +792,23 @@ impl Menu {
     }
 }
 
+/// The settings menu with line `at` picked, and the frame-rate line, for the pictures of `keys_menu`'s
+/// preview test.
+#[cfg(test)]
+pub(super) fn preview(fonts: &mut Fonts, k: f32, height: u32, at: usize) -> (Canvas, Canvas) {
+    let mut menu = Menu::new();
+    menu.at = at;
+    menu.values[1] = "2".to_owned();
+    (menu.picture(fonts, k, height), fps_picture(fonts, k, (23.4, 2)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, fancy_fps: None, fancy_open: false };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -560,7 +823,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, fancy_fps: None, fancy_open: false };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {

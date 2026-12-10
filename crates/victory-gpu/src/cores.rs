@@ -57,6 +57,168 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     ask(what, 1);
 }
 
+/// `VICTORY_OWN_CORE=<n>` (0, the default: none): the last `n` physical
+/// cores (both logical processors of each) are kept for threads a frame
+/// waits for, one core each, in the order of `slot`: 0 the submitting
+/// thread, 1 the relay (the landing of what shaders wrote, which the title
+/// waits for at its fences). Every other thread of the process, the title's
+/// and the driver's too, runs on the other cores (the process' default
+/// sets).
+///
+/// Why: in the heaviest cutscene shots 10.4 of the 16 logical processors of
+/// an 8-core Ryzen were busy (profile P1, 2026-12-01), the title's threads,
+/// the list translators and the streaming workers beside the submitting
+/// thread, which shared its core with whatever ran on the other half of it
+/// and waited to be run at all (the timeline's "woken, not running yet",
+/// 8 ms of a 107 ms frame's chain). A core of its own runs it at the full
+/// speed of one, at once when woken. The others lose that core.
+pub(crate) fn own_core(what: &str, slot: usize) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let Some(ids) = kept_cores().get(slot) else {
+        return;
+    };
+    // SAFETY: this thread and ids of the system's sets.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) } != 0;
+    tracing::info!(what, ok, ids = ?ids, "the thread runs on a core of its own (VICTORY_OWN_CORE)");
+}
+
+/// `VICTORY_WIDE_BESIDE=1` (off unless asked for), with [`own_core`]: the
+/// calling thread (the first helper the submitting thread spreads its
+/// refreshes over) runs on the submitting thread's kept core, beside it.
+///
+/// Why: the kept core has two logical processors and the submitting thread
+/// uses one; the helpers, on the other cores with everything else, came to
+/// its refreshes 22 us after a call began instead of 11, and to 19.8 calls a
+/// frame not at all (runs AF2-AF7, against 11.2 without the kept core). One
+/// beside it is free whenever it is woken, and it waits awake for the next
+/// work (`shadow::wide`). Whether the thread was put there.
+pub(crate) fn beside_submit(what: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    if std::env::var_os("VICTORY_WIDE_BESIDE").is_none_or(|v| v != "1") {
+        return false;
+    }
+    let Some(ids) = kept_cores().first() else {
+        return false;
+    };
+    // SAFETY: this thread and ids of the system's sets.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) } != 0;
+    tracing::info!(what, ok, ids = ?ids, "a helper runs beside the submitting thread, on its kept core (VICTORY_WIDE_BESIDE)");
+    ok
+}
+
+/// The ids of the cores' sets [`own_core`] keeps, one list per core, in slot
+/// order (none without `VICTORY_OWN_CORE`). The first call keeps them: the
+/// rest of the process is then run on the other cores.
+fn kept_cores() -> &'static Vec<Vec<u32>> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+    static KEPT: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        let n = std::env::var("VICTORY_OWN_CORE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        if n == 0 {
+            return Vec::new();
+        }
+        let sets = cpu_sets_by_core();
+        let mut cores: Vec<u8> = sets.iter().map(|s| s.1).collect();
+        cores.sort_unstable();
+        cores.dedup();
+        // Half the cores at most are kept.
+        if cores.len() < 4 {
+            return Vec::new();
+        }
+        let n = n.min(cores.len() / 2);
+        let kept_cores: Vec<u8> = cores.iter().rev().take(n).copied().collect();
+        let others: Vec<u32> = sets.iter().filter(|s| !kept_cores.contains(&s.1)).map(|s| s.0).collect();
+        // SAFETY: our own process and ids of the system's sets.
+        let ok = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32) } != 0;
+        let kept: Vec<Vec<u32>> =
+            kept_cores.iter().map(|c| sets.iter().filter(|s| s.1 == *c).map(|s| s.0).collect()).collect();
+        tracing::info!(
+            ok,
+            kept = ?kept,
+            others = others.len(),
+            "cores kept for the threads a frame waits for; the rest of the process runs on the others (VICTORY_OWN_CORE)"
+        );
+        if ok { kept } else { Vec::new() }
+    })
+}
+
+/// `VICTORY_SUBMIT_CORE=1` (off by default): the last physical core (both
+/// its logical processors) is the submitting thread's, and our threads that
+/// work beside it in numbers (the list translators, the helpers its
+/// refreshes and the landings share work with) run on the other cores. The
+/// title's threads and the rest of the process are left as they are, unlike
+/// [`own_core`], which takes the core from them too.
+///
+/// Why: the processor is saturated in the world (victory.exe ≈ 12.4 of 16
+/// logical processors, 2026-12-09, run Z1), the eight list translators
+/// alone some 5.3 (profile ZA1). With four of them instead of eight the
+/// submitting thread prepared a frame in 23.7 ms instead of 30.6 (run AA3),
+/// for the core it no longer shared, but the lists came late. The title's
+/// main thread, the likeliest neighbour here, spends much of its frame in
+/// `MWAITX` waiting for the card (profile ZA1), which leaves its core to the
+/// other half.
+fn submit_core() -> Option<&'static (Vec<u32>, Vec<u32>)> {
+    static SETS: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| {
+        if std::env::var_os("VICTORY_SUBMIT_CORE").is_none_or(|v| v != "1") {
+            return None;
+        }
+        let sets = cpu_sets_by_core();
+        let last = sets.iter().map(|s| s.1).max()?;
+        let cores = sets.iter().map(|s| s.1).collect::<std::collections::BTreeSet<_>>().len();
+        if cores < 4 {
+            return None;
+        }
+        let kept: Vec<u32> = sets.iter().filter(|s| s.1 == last).map(|s| s.0).collect();
+        let others: Vec<u32> = sets.iter().filter(|s| s.1 != last).map(|s| s.0).collect();
+        tracing::info!(?kept, others = others.len(), "a core kept for the submitting thread, away from our busy helpers (VICTORY_SUBMIT_CORE)");
+        Some((kept, others))
+    })
+    .as_ref()
+}
+
+/// [`submit_core`]: the calling thread goes to the kept core (`submitting`)
+/// or to the others.
+pub(crate) fn submit_core_for(what: &str, submitting: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let Some((kept, others)) = submit_core() else {
+        return;
+    };
+    let ids = if submitting { kept } else { others };
+    // SAFETY: this thread and ids of the system's sets.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) } != 0;
+    tracing::debug!(what, submitting, ok, "the thread's processors (VICTORY_SUBMIT_CORE)");
+}
+
+/// The system's processor sets of group 0: each one's id and its physical
+/// core.
+fn cpu_sets_by_core() -> Vec<(u32, u8)> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 {
+            sets.push((set.Id, set.CoreIndex));
+        }
+        at += info.Size as usize;
+    }
+    sets
+}
+
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {

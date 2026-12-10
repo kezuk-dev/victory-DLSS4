@@ -101,22 +101,24 @@ fn ahead() -> usize {
     *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
 }
 
-/// Submissions begun and finished ([`crate::host::submissions`]), and how
-/// many blocks to make ahead (0: every block is ripe at once).
+/// Submissions begun and finished ([`crate::host::submissions`]), how
+/// many blocks to make ahead (0: every block is ripe at once), and whether
+/// a block may be made at all (not in [`in_holes`]).
 #[derive(Clone, Copy)]
 struct Ripe {
     started: u64,
     finished: u64,
     ahead: usize,
+    grow: bool,
 }
 
 impl Ripe {
-    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0 };
+    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, grow: true };
 
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
         // Not more than are kept ([`room`]): they would go and be made again.
-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)), grow: !holes_only() }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -126,6 +128,13 @@ impl Ripe {
 
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a piece is cut from the fullest block that holds it (VIctory-Fusion;
+/// `VICTORY_POOL_FIT=first`: from the first block with room, as before).
+fn fullest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_POOL_FIT").map_or(true, |v| v.trim() != "first"))
+}
 
 /// The free ranges of a block: start and length, never two that touch.
 struct Ranges(BTreeMap<u64, u64>);
@@ -180,6 +189,8 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    /// The bytes of `free` (pieces resting count as taken).
+    free_bytes: u64,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -229,13 +240,30 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if fullest_first() {
+            // The fullest block that holds it: the pieces keep together, and
+            // the blocks they leave empty out and are let go. Taken from the
+            // first block with room, they spread over every block as the
+            // world streamed: 1.2 to 1.36 GB of an 8 GB card's texture blocks
+            // stayed free and taken (2026-11-30 11:59 run), its use past the
+            // budget (DLSS's "out of VRAM" 18,593 times), new textures waiting.
+            let mut fits: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free_bytes >= len).map(|b| (b.free_bytes, i)))
+                .collect();
+            fits.sort_unstable();
+            found = fits.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -249,6 +277,8 @@ impl<B: Clone> Pool<B> {
         // small texture. Existing free ranges remain usable during backoff.
         let (i, start) = match found {
             Some(found) => found,
+            // Only the room of the blocks there are ([`in_holes`]).
+            None if !ripe.grow => return None,
             None => {
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
@@ -263,13 +293,15 @@ impl<B: Clone> Pool<B> {
                 }
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
+            if ripe.grow
+                && empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started);
             }
         }
         let block = self.blocks[i].as_mut()?;
+        block.free_bytes = block.free_bytes.saturating_sub(len);
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -294,7 +326,8 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] =
+            Some(Block { memory, free: Ranges::new(BLOCK), free_bytes: BLOCK, used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -316,6 +349,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                block.free_bytes = (block.free_bytes + piece.len).min(BLOCK);
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -360,6 +394,53 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    /// Set by [`in_holes`] on this thread.
+    static HOLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A texture asked for in [`in_holes`] was not made: no room for it in
+    /// the blocks there are ([`missed_hole`]).
+    static MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the textures it makes cut only from the free room of the
+/// texture blocks there are: no block is made, no texture gets an
+/// allocation of its own (`crate::resource` makes none), so the card's
+/// memory in use does not grow. Also whether a texture was not made for
+/// want of such room.
+///
+/// For the texture queue while the card has no room (`draw.rs`
+/// `heap_textures`): the room of the blocks counts as free for the line
+/// (`crate::resource::room`), but a new texture waited all the same, and
+/// pieces given back by textures let go or replaced by one with more levels
+/// stayed free. A player's 34 minutes with frame generation (2026-12-05
+/// 16:15) ended with 1.73 GB of the blocks free, the card 570 MB past its
+/// budget and 663,500 slots that kept showing another texture (red leaves
+/// at Palmetto) while theirs waited.
+pub(crate) fn in_holes<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HOLES.set(false);
+        }
+    }
+    HOLES.set(true);
+    MISSED.set(false);
+    let reset = Reset;
+    let made = f();
+    drop(reset);
+    (made, MISSED.replace(false))
+}
+
+/// Whether textures are made only in the blocks' free room now ([`in_holes`]).
+pub(crate) fn holes_only() -> bool {
+    HOLES.get()
+}
+
+/// A texture was not made in [`in_holes`] for want of room in the blocks.
+pub(crate) fn missed_hole() {
+    MISSED.set(true);
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -680,7 +761,7 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "no block of texture memory");
         }
         if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            && let Err(e) = crate::host::resident(device, h, crate::host::Made::TextureBlock).and_then(|()| crate::host::mapped(device))
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
@@ -806,8 +887,13 @@ mod tests {
         pool.give(first, 10);
         let (p, _, _) = pool.take(first.len, 65536, 10 + REST - 1, make).unwrap();
         assert_ne!((p.block, p.start), (first.block, first.start));
-        let (q, _, again) = pool.take(first.len, 65536, 10 + REST, make).unwrap();
-        assert_eq!((q.block, q.start, again), (first.block, first.start, true));
+        // Once it has rested, its place is free again (and taken by whatever
+        // fits there best).
+        pool.rested(10 + REST);
+        let block = pool.blocks[first.block].as_ref().unwrap();
+        assert!(block.free.0.range(..=first.start).next_back().is_some_and(|(&s, &l)| s + l >= first.start + first.len));
+        let (q, _, _) = pool.take(first.len, 65536, 10 + REST, make).unwrap();
+        assert!(taken.iter().chain([&p]).all(|o| o.block != q.block || q.start + q.len <= o.start || o.start + o.len <= q.start || o == &first));
         // Everything back: the empty blocks past the spare ones go.
         for p in taken.drain(1..).chain([p, q]) {
             pool.give(p, 20);
@@ -820,6 +906,42 @@ mod tests {
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
+    /// Pieces go to the fullest block that holds them, so that the blocks
+    /// pieces leave become empty and go; each block counts its free bytes.
+    #[test]
+    fn pieces_go_to_the_fullest_block_that_holds_them() {
+        let mut pool: Pool<u32> = Pool::new(0);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        const MB: u64 = 1 << 20;
+        let free = |pool: &Pool<u32>, i: usize| pool.blocks[i].as_ref().unwrap().free_bytes / MB;
+        // (A piece is at most half a block, 32 MB, when no blocks are made
+        // ahead: `take_ripe`.)
+        // The first block: 32 + 16 MB in it, 16 free.
+        let a = pool.take(32 * MB, 65536, 0, make).unwrap().0;
+        let b = pool.take(16 * MB, 65536, 0, make).unwrap().0;
+        assert_eq!((a.block, b.block, free(&pool, 0)), (0, 0, 16));
+        // 24 MB do not fit there: a second block.
+        let c = pool.take(24 * MB, 65536, 0, make).unwrap().0;
+        assert_eq!((c.block, free(&pool, 1)), (1, 40));
+        // 32 MB of the first back: 48 free there, 40 in the second.
+        pool.give(a, 0);
+        pool.rested(REST);
+        assert_eq!((free(&pool, 0), free(&pool, 1)), (48, 40));
+        // 8 MB fit in both: the fuller second takes them (the first block
+        // with room would have been the first).
+        let d = pool.take(8 * MB, 65536, REST, make).unwrap().0;
+        assert_eq!((d.block, free(&pool, 0), free(&pool, 1)), (1, 48, 32));
+        // The first's last piece back: it is empty and goes (no spare kept).
+        pool.give(b, REST);
+        pool.rested(2 * REST);
+        assert_eq!((pool.blocks(), made.get()), (1, 2));
+        let _ = (c, d);
+    }
+
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
         let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
@@ -828,7 +950,7 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let at = |started, finished| Ripe { started, finished, ahead: 2 };
+        let at = |started, finished| Ripe { started, finished, ahead: 2, grow: true };
         let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
@@ -851,6 +973,51 @@ mod tests {
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    /// In the blocks' free room only ([`in_holes`]): a piece that fits is cut
+    /// from a block there is, one that does not is refused, and no block is
+    /// made, not even ahead.
+    #[test]
+    fn pieces_only_in_the_room_there_is_make_no_block() {
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        const MB: u64 = 1 << 20;
+        let ripe = |grow| Ripe { started: 0, finished: 0, ahead: 2, grow };
+        // One block with 40 MB taken, and one made ahead of it.
+        let a = pool.take_ripe(40 * MB, 65536, 0, ripe(true), make).unwrap().0;
+        assert_eq!((made.get(), pool.blocks()), (2, 2));
+        // 8 MB go in its free 24 (the fullest that holds them).
+        let b = pool.take_ripe(8 * MB, 65536, 0, ripe(false), make).unwrap().0;
+        assert_eq!(b.block, a.block);
+        // 64 MB fit only in the empty one made ahead; none is made after it.
+        let c = pool.take_ripe(BLOCK, 65536, 0, ripe(false), make).unwrap().0;
+        assert_ne!(c.block, a.block);
+        // 20 MB fit nowhere now (16 free in the first): refused, nothing made.
+        assert!(pool.take_ripe(20 * MB, 65536, 0, ripe(false), make).is_none());
+        assert_eq!((made.get(), pool.blocks()), (2, 2));
+        // Allowed to grow: a third block (and one ahead of it).
+        assert!(pool.take_ripe(20 * MB, 65536, 0, ripe(true), make).is_some());
+        assert!(made.get() > 2);
+    }
+
+    /// [`in_holes`] is set for its closure only, and says whether a texture
+    /// was missed in it.
+    #[test]
+    fn in_holes_is_for_its_closure() {
+        assert!(!holes_only());
+        let (inside, missed) = in_holes(|| {
+            let inside = holes_only();
+            missed_hole();
+            inside
+        });
+        assert!(inside && missed && !holes_only());
+        let ((), missed) = in_holes(|| ());
+        assert!(!missed);
     }
 
     /// A pooled texture's piece comes back when its last reference goes, not

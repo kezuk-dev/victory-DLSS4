@@ -109,12 +109,88 @@ pub(super) enum Waits {
     Yes,
 }
 
+/// Whether only the steps after a copy at its place that waits for readers
+/// ([`Waits::ForReaders`]) count as reading its destination
+/// (`VICTORY_PLACED_ORDER=1`; off unless asked for).
+///
+/// A step before the copy reads the bytes as they were before it, which is
+/// what the list's order asks; whether flights write what it reads it looks
+/// at itself ([`super::blocked_by`]). Host-only steps have no such look, and
+/// count as before wherever they are.
+///
+/// Why: in the heavy scene of series AU the whole line was waited for 0.7
+/// times a frame, some 20 ms each, for title memory read where such a copy
+/// writes; never in the light one.
+pub(super) fn ordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER").is_some_and(|v| v == "1"))
+}
+
+/// Whether `ranges` and `[from, to)` meet (`ranges` in no order).
+fn meets(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    ranges.iter().any(|&(a, b)| a < to && from < b)
+}
+
+/// Whether `step` (the `i`th of its list, `forwarded` its list's) reads one of
+/// `ranges` on the CPU, as [`read_by`] has it.
+pub(super) fn reads(step: &Step, forwarded: &[(usize, usize)], i: usize, ranges: &[(usize, usize)]) -> bool {
+    match step {
+        &Step::Copy(_, src, len) => meets(ranges, src, src + len),
+        &Step::Fill(_, src, len, _) => {
+            let src = forwarded_at(forwarded, i).unwrap_or(src);
+            meets(ranges, src, src + len)
+        }
+        Step::Texture(staging) => {
+            let (at, len) = staging.memory();
+            meets(ranges, at, at + len)
+        }
+        &Step::Plane((at, len), _) => meets(ranges, at, at.saturating_add(len)),
+        Step::Host(_, (from, to)) => meets(ranges, *from, *to),
+        Step::Placed(p) => p.from.is_some() && meets(ranges, p.src, p.src + p.len),
+        _ => false,
+    }
+}
+
+/// Diagnostics: what `step` is and reads, for the blame of a wait
+/// [`reads`] found, after the copy.
+#[cfg(feature = "diagnostics")]
+pub(super) fn reader_after(step: &Step, forwarded: &[(usize, usize)], i: usize) -> (&'static str, usize, usize) {
+    match step {
+        &Step::Copy(_, src, len) => ("what a buffer copy at its place writes, read after it by a buffer copy's source", src, len),
+        &Step::Fill(_, src, len, _) => {
+            ("what a buffer copy at its place writes, read after it by a fill of upload memory", forwarded_at(forwarded, i).unwrap_or(src), len)
+        }
+        Step::Texture(staging) => {
+            let (at, len) = staging.memory();
+            ("what a buffer copy at its place writes, read after it by a texture's staging", at, len)
+        }
+        &Step::Plane((at, len), _) => ("what a buffer copy at its place writes, read after it by a movie plane", at, len),
+        Step::Host(_, (from, to)) => ("what a buffer copy at its place writes, read after it by a host-only step", *from, to - from),
+        Step::Placed(p) => ("what a buffer copy at its place writes, read after it by a placed copy's source", p.src, p.len),
+        _ => ("what a buffer copy at its place writes, read after it", 0, 0),
+    }
+}
+
+/// Whether a host-only step of `runs` reads one of `ranges`.
+pub(super) fn host_read_by(runs: &[&HostList], ranges: &[(usize, usize)]) -> bool {
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| matches!(step, Step::Host(_, (from, to)) if meets(ranges, *from, *to)))
+    })
+}
+
 /// Whether a step of `runs` reads one of `ranges` on the CPU.
 pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
     join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
+    // (A fill [`forwarded`] reads the copy's source, not these bytes.)
+    let forwards = forwarded_runs(runs);
+    runs.iter().zip(&forwards).any(|(list, forwarded)| {
+        let deferred = list.deferred();
+        deferred.copies.iter().enumerate().any(|(i, step)| match step {
+            &Step::Copy(_, src, len) => touches(&ranges, src, src + len),
+            &Step::Fill(_, src, len, _) => {
+                let src = forwarded_at(forwarded, i).unwrap_or(src);
+                touches(&ranges, src, src + len)
+            }
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
@@ -123,6 +199,39 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
             Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
             Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
             _ => false,
+        })
+    })
+}
+
+/// Diagnostics: the first step of `runs` that reads one of `ranges` on the
+/// CPU ([`read_by`]), as a kind for the frame line's blame and the bytes it
+/// reads (address, length).
+#[cfg(feature = "diagnostics")]
+pub(super) fn reader(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> Option<(&'static str, usize, usize)> {
+    join_ranges(&mut ranges, []);
+    let forwards = forwarded_runs(runs);
+    runs.iter().zip(&forwards).find_map(|(list, forwarded)| {
+        let deferred = list.deferred();
+        deferred.copies.iter().enumerate().find_map(|(i, step)| match step {
+            &Step::Copy(_, src, len) => touches(&ranges, src, src + len)
+                .then_some(("what a buffer copy at its place writes, read by a later buffer copy's source", src, len)),
+            &Step::Fill(_, src, len, _) => {
+                let src = forwarded_at(forwarded, i).unwrap_or(src);
+                touches(&ranges, src, src + len)
+                    .then_some(("what a buffer copy at its place writes, read by a later fill of upload memory", src, len))
+            }
+            Step::Texture(staging) => {
+                let (at, len) = staging.memory();
+                touches(&ranges, at, at + len)
+                    .then_some(("what a buffer copy at its place writes, read by a later texture's staging", at, len))
+            }
+            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len))
+                .then_some(("what a buffer copy at its place writes, read by a later movie plane", at, len)),
+            Step::Host(_, (from, to)) => touches(&ranges, *from, *to)
+                .then_some(("what a buffer copy at its place writes, read by a later host-only step", *from, to - from)),
+            Step::Placed(p) => (p.from.is_some() && touches(&ranges, p.src, p.src + p.len))
+                .then_some(("what a buffer copy at its place writes, read by a later placed copy's source", p.src, p.len)),
+            _ => None,
         })
     })
 }
@@ -292,8 +401,214 @@ impl HostList {
     }
 }
 
+/// Whether a fill that reads only bytes a copy at its place earlier in its
+/// list writes reads the copy's source instead ([`forwarded`];
+/// `VICTORY_PLACED_FORWARD=0`: it reads the destination, and waits for the
+/// flights that write it, as before).
+///
+/// The title copies a few hundred bytes a frame into its ring of constants,
+/// out of memory a shader wrote, and the draw behind the copy reads them.
+/// When the frame before's flight that did the same was still in the air,
+/// the fill was refused on the card as behind the copy, and the submission
+/// stood 40 ms until every flight had landed (run M12: 0.3 times a frame,
+/// 11.8 ms a frame). After that wait title memory at the destination took
+/// the source's bytes, which the fill then read: the source is what it read
+/// all along.
+pub(super) fn forward() -> bool {
+    crate::toggled!("VICTORY_PLACED_FORWARD")
+}
+
+/// What [`forward_plan`] knows of a step.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Item {
+    Placed { dst: usize, src: usize, len: usize },
+    Fill { src: usize, len: usize },
+    /// Title memory written on the CPU, or by shaders.
+    Write { from: usize, to: usize },
+    /// Anything, anywhere.
+    Any,
+    Other,
+}
+
+/// By step (in order), the address a fill reads instead of its own: in the
+/// source of the last copy at its place before it whose destination holds
+/// all the fill reads, when nothing between them writes that destination or
+/// the source, and nothing of the list wrote the source before the copy
+/// (what the card copies is not what title memory holds then).
+pub(super) fn forward_plan(items: impl Iterator<Item = Item>) -> Vec<(usize, usize)> {
+    let meet = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
+    // (dst, len, src) of copies whose bytes stand; what was written so far.
+    let mut standing: Vec<(usize, usize, usize)> = Vec::new();
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, item) in items.enumerate() {
+        match item {
+            Item::Placed { dst, src, len } => {
+                standing.retain(|&(d, l, s)| !meet(d, d + l, dst, dst + len) && !meet(s, s + l, dst, dst + len));
+                if !written.iter().any(|&(f, t)| meet(f, t, src, src + len)) {
+                    standing.push((dst, len, src));
+                }
+            }
+            Item::Fill { src, len } => {
+                if let Some(&(d, _, s)) = standing.iter().rev().find(|&&(d, l, _)| d <= src && src + len <= d + l) {
+                    out.push((i, s + (src - d)));
+                }
+            }
+            Item::Write { from, to } => {
+                standing.retain(|&(d, l, s)| !meet(d, d + l, from, to) && !meet(s, s + l, from, to));
+                written.push((from, to));
+            }
+            Item::Any => {
+                standing.clear();
+                written.push((0, usize::MAX));
+            }
+            Item::Other => {}
+        }
+    }
+    out
+}
+
+/// [`forward_plan`] for a list's steps; empty when the switch is off or the
+/// list has no copy at its place.
+pub(super) fn forwarded(steps: &[Step]) -> Vec<(usize, usize)> {
+    if !forward() || !steps.iter().any(|s| matches!(s, Step::Placed(_))) {
+        return Vec::new();
+    }
+    forward_plan(steps.iter().map(item))
+}
+
+/// What [`forward_plan`] knows of a step.
+fn item(step: &Step) -> Item {
+    match step {
+        Step::Placed(p) => Item::Placed { dst: p.dst, src: p.src, len: p.len },
+        &Step::Fill(_, src, len, _) => Item::Fill { src, len },
+        &Step::Copy(dst, _, len) => Item::Write { from: dst, to: dst + len },
+        &Step::GpuWrite(_, address, len) => Item::Write { from: address, to: address + len },
+        Step::Run(_) => Item::Any,
+        _ => Item::Other,
+    }
+}
+
+/// Whether a fill reads the source of a copy at its place in an earlier list
+/// of the same submission too, not only in its own list
+/// (`VICTORY_PLACED_FORWARD_LISTS=1`; off by default).
+///
+/// Run P1 (2026-12-08, diag): the submitting thread waited 6-12 ms a frame,
+/// 0.9 times a frame, for "what a buffer copy at its place writes, read by a
+/// later fill of upload memory" (`place::read_by`), while the card's steps
+/// counted nothing done or refused. The fill reads the copy's destination in a
+/// later list than the copy's, where [`forwarded`] (one list at a time) does
+/// not see it. After the wait the fill read title memory at the destination,
+/// which the copy had just been given on the CPU (`Placed::prepare` with
+/// nothing in the air): the source's bytes, as without it.
+pub(super) fn across_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FORWARD_LISTS").is_some_and(|v| v == "1"))
+}
+
+/// [`forwarded`] for each of a submission's lists, in their order: with
+/// [`across_lists`], planned over the steps of all of them, in order (a list's
+/// steps are done after the earlier lists', on the CPU and on the card).
+pub(super) fn forwarded_runs(runs: &[&HostList]) -> Vec<Vec<(usize, usize)>> {
+    if !across_lists() || runs.len() < 2 {
+        return runs.iter().map(|list| forwarded(&list.deferred().copies)).collect();
+    }
+    let mut out = vec![Vec::new(); runs.len()];
+    if !forward() {
+        return out;
+    }
+    // Where each list's steps begin among all of them.
+    let mut starts = Vec::with_capacity(runs.len());
+    let mut items = Vec::new();
+    let mut placed = false;
+    for list in runs {
+        let deferred = list.deferred();
+        starts.push(items.len());
+        for step in deferred.copies.iter() {
+            placed |= matches!(step, Step::Placed(_));
+            items.push(item(step));
+        }
+    }
+    if !placed {
+        return out;
+    }
+    split_plan(forward_plan(items.into_iter()), &starts, &mut out);
+    out
+}
+
+/// A plan over several lists' steps ([`forward_plan`], by place among all of
+/// them, in order) by list: `starts` says where each list's steps begin.
+fn split_plan(plan: Vec<(usize, usize)>, starts: &[usize], out: &mut [Vec<(usize, usize)>]) {
+    for (at, src) in plan {
+        // (An empty list starts where the next one does: the last of equal
+        // starts is the list that holds the step.)
+        let k = starts.partition_point(|&s| s <= at) - 1;
+        out[k].push((at - starts[k], src));
+    }
+}
+
+/// The address step `i` reads instead of its own ([`forwarded`]).
+pub(super) fn forwarded_at(forwarded: &[(usize, usize)], i: usize) -> Option<usize> {
+    forwarded.binary_search_by_key(&i, |&(at, _)| at).ok().map(|k| forwarded[k].1)
+}
+
 #[cfg(test)]
 mod tests {
+
+    use super::{Item, forward_plan, split_plan};
+
+    fn plan(items: &[Item]) -> Vec<(usize, usize)> {
+        forward_plan(items.iter().copied())
+    }
+
+    #[test]
+    fn a_plan_over_lists_goes_back_to_each_list() {
+        // List 0: the copy (steps 0-1); list 1 empty; list 2: the fill at its place 1.
+        let placed = Item::Placed { dst: 100, src: 500, len: 16 };
+        let all = [placed, Item::Other, Item::Other, Item::Fill { src: 104, len: 8 }];
+        let starts = [0, 2, 2];
+        let mut out = vec![Vec::new(); 3];
+        split_plan(plan(&all), &starts, &mut out);
+        assert_eq!(out, [vec![], vec![], vec![(1, 504)]]);
+        // A fill in the copy's own list stays there.
+        let mut out = vec![Vec::new(); 2];
+        split_plan(plan(&[placed, Item::Fill { src: 100, len: 4 }, Item::Other]), &[0, 2], &mut out);
+        assert_eq!(out, [vec![(1, 500)], vec![]]);
+        // A write to the destination in a list between: not forwarded.
+        let between = [placed, Item::Write { from: 100, to: 101 }, Item::Fill { src: 100, len: 4 }];
+        let mut out = vec![Vec::new(); 3];
+        split_plan(plan(&between), &[0, 1, 2], &mut out);
+        assert!(out.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_fill_behind_a_copy_at_its_place_reads_the_source() {
+        let placed = Item::Placed { dst: 100, src: 500, len: 16 };
+        assert_eq!(plan(&[placed, Item::Other, Item::Fill { src: 104, len: 8 }]), [(2, 504)]);
+        // All of what it reads, or nothing.
+        assert!(plan(&[placed, Item::Fill { src: 110, len: 8 }]).is_empty());
+        // Ahead of the copy: its own bytes.
+        assert!(plan(&[Item::Fill { src: 100, len: 16 }, placed]).is_empty());
+    }
+
+    #[test]
+    fn what_is_written_between_stops_it() {
+        let placed = Item::Placed { dst: 100, src: 500, len: 16 };
+        let fill = Item::Fill { src: 100, len: 16 };
+        assert!(plan(&[placed, Item::Write { from: 108, to: 109 }, fill]).is_empty());
+        assert!(plan(&[placed, Item::Write { from: 510, to: 600 }, fill]).is_empty());
+        assert!(plan(&[placed, Item::Any, fill]).is_empty());
+        assert_eq!(plan(&[placed, Item::Write { from: 116, to: 200 }, fill]), [(2, 500)]);
+        // A source written before the copy: what the card copies is not title memory's.
+        assert!(plan(&[Item::Write { from: 504, to: 505 }, placed, fill]).is_empty());
+    }
+
+    #[test]
+    fn the_last_copy_to_the_bytes_is_the_one() {
+        let first = Item::Placed { dst: 100, src: 500, len: 16 };
+        let second = Item::Placed { dst: 96, src: 900, len: 32 };
+        assert_eq!(plan(&[first, second, Item::Fill { src: 100, len: 16 }]), [(2, 904)]);
+    }
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

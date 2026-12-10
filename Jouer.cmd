@@ -4,7 +4,9 @@ rem   Jouer.cmd          menu
 rem   Jouer.cmd 1..5     lance ce mode directement
 rem   Jouer.cmd check    montre ce qui est pret
 setlocal
+rem Le dossier de ce fichier ; copie ailleurs, celui que le lanceur Vyron a note (depot= de lanceur.txt).
 set "PS1=%~dp0scripts\play-fusion.ps1"
+if not exist "%PS1%" if exist "%LOCALAPPDATA%\victory\lanceur.txt" for /f "usebackq tokens=1* delims==" %%a in ("%LOCALAPPDATA%\victory\lanceur.txt") do if /i "%%a"=="depot" set "PS1=%%b\scripts\play-fusion.ps1"
 if not exist "%PS1%" (
   echo Introuvable : %PS1%
   pause
@@ -20,11 +22,11 @@ if not "%PICK%"=="" goto :run
 
 :menu
 echo ==================================================================
-echo   GTA VI - VIctory-Fusion (RTX 4060 Ti 8 Go, Ryzen 7 5700X3D)
+echo   Vyron - victory-DLSS4 (RTX 4060 Ti 8 Go, Ryzen 7 5700X3D)
 echo ==================================================================
-echo   1. Series S + DLSS Qualite + generation d'images 2x      ~42 im/s  [recommande]
-echo   2. Series S + DLSS Performance + generation d'images 2x  ~44 im/s, plus de marge
-echo   3. Series S + DLSS Performance, sans generation          ~23 fps, plus reactif
+echo   1. Series S + DLSS Performance, sans generation d'images  ~26 fps, textures completes [conseille]
+echo   2. Series S + DLSS Qualite, sans generation d'images      ~25 fps, un peu plus net
+echo   3. Series S + DLSS Qualite + generation d'images 2x      ~40 im/s affichees, moins de textures
 echo   4. Series X 1920x1080 natif + DLSS Perf. + generation 2x  plus detaille
 echo   5. Series X 1920x1080 natif + DLSS Qualite + generation 2x
 echo.

@@ -79,6 +79,14 @@ Thumbs.db
 
 # NVIDIA's own files (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA; never part of this repository)
 /nvidia-sdk/
-# What the F1 menu saved
+# What the F1 menu saved, and copies of it
 /victory-settings.txt
 /victory-settings.*.txt
+/victory-settings.txt.*
+# What the keys menu (F2) and the multiplayer console (F8) saved: this player's own
+/victory-binds.txt
+/victory-net.txt
+# What launcher\construire.ps1 makes (it draws the Vyron icon at every build)
+/launcher/icone.ico
+/launcher/icone-apercu.png
+/launcher/fond*

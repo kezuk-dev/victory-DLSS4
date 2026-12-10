@@ -63,6 +63,8 @@ pub fn overlay_has_input() -> bool {
 }
 /// The multiplayer client the F8 console drives (`/connect <ip:port>`), with `victory-server`.
 pub mod net;
+/// Discord's Rich Presence: Vyron, alone or on which server.
+pub mod discord;
 /// The keys of the keyboard's stand-in pad, which the keys menu changes while the game runs.
 pub mod binds;
 #[cfg(windows)]

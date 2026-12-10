@@ -194,6 +194,8 @@ pub fn run(
     // What a server asks of the game (move the player, the time, the weather), on its task queue.
     #[cfg(windows)]
     crate::actions::install(&hash, image.base());
+    // Discord: "Playing Vyron", alone or on which server (VICTORY_DISCORD=0 turns it off).
+    victory_gpu::discord::start();
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {

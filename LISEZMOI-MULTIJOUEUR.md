@@ -308,6 +308,30 @@ VICTORY_NET_AUTORUN=/connect 192.168.1.20:7777
 - Elles sont tapées dès que ton personnage est dans le monde.
 - Après un `/connect`, la ligne suivante attend que la connexion soit faite.
 
+### Discord : « Joue à Vyron »
+
+Si Discord est ouvert sur le PC, ton profil montre que tu joues à **Vyron** pendant la partie :
+
+- en solo : « En solo », avec le temps de jeu ;
+- en multijoueur : « En multijoueur », « Sur « nom du serveur » » et le nombre de joueurs (par exemple
+  3 sur 8), avec le temps passé sur le serveur.
+
+Le serveur est montré par son nom (son `motd` dans `server.properties`), jamais par son adresse : ton
+adresse IP ou celle de l'hôte n'apparaît pas. Tout passe par le Discord de ton PC (`crates\victory-gpu\src\discord.rs`) :
+rien n'est envoyé ailleurs. Si Discord s'ouvre après le jeu, l'activité apparaît dans les 20 secondes ;
+elle disparaît quand le jeu se ferme.
+
+Pour ne pas l'afficher, ajoute cette ligne dans `victory-settings.txt` (le fichier du menu F1, dans le
+dossier victory-DLSS4) :
+
+```
+VICTORY_DISCORD=0
+```
+
+Le nom « Vyron » et le logo viennent de l'application Discord « Vyron » (discord.com/developers) : son
+identifiant (1580600631067156512) est écrit dans `discord.rs` (`APP`), son logo est l'image `vyron` de ses « Rich Presence Art
+Assets ». `VICTORY_DISCORD_APP=<identifiant>` en prend une autre.
+
 ## Pour les développeurs
 
 - **Le protocole** est dans `crates/victory-net` : du texte en lignes, séparé par des tabulations, sur

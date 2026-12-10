@@ -138,6 +138,11 @@ struct State {
     /// In the order the server first gave each key (an extension shows its lines in its order).
     hud: Vec<(String, String)>,
     notice: Option<(String, Instant)>,
+    /// The server's name (its message of the day), its most players, and when the player came in (Unix
+    /// seconds): for Discord ([`presence`]).
+    title: String,
+    max: u32,
+    since: Option<u64>,
 }
 
 /// A server line: a known key keeps its place, a new one goes last, an empty text takes it away.
@@ -160,6 +165,9 @@ fn forget_server(s: &mut State) {
     s.marks.clear();
     s.hud.clear();
     s.notice = None;
+    s.title.clear();
+    s.max = 0;
+    s.since = None;
 }
 
 const MOST_LINES: usize = 200;
@@ -180,6 +188,9 @@ fn state() -> &'static Mutex<State> {
             marks: BTreeMap::new(),
             hud: Vec::new(),
             notice: None,
+            title: String::new(),
+            max: 0,
+            since: None,
         })
     })
 }
@@ -216,6 +227,28 @@ pub fn view() -> View {
         hud: s.hud.clone(),
         notice: s.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(t, _)| t.clone()),
     }
+}
+
+/// What Discord shows of the multiplayer side ([`crate::discord`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Presence {
+    pub online: bool,
+    /// The server's name, its message of the day (never its address).
+    pub server: String,
+    /// The player and the others there.
+    pub players: u32,
+    pub max: u32,
+    /// When the player came in, Unix seconds.
+    pub since: Option<u64>,
+}
+
+/// Online or not, and where ([`Presence`]).
+pub fn presence() -> Presence {
+    let s = lock();
+    if s.status != Status::Online {
+        return Presence::default();
+    }
+    Presence { online: true, server: s.title.clone(), players: s.players.len() as u32 + 1, max: s.max, since: s.since }
 }
 
 /// Where the player's name is kept: `victory-net.txt` beside the F1 menu's file, else in
@@ -594,7 +627,7 @@ fn run(generation: u64, address: &str, password: &str) -> Result<(), String> {
     let mut pending = VecDeque::new();
     let first = read_line(&mut stream, &mut lines, &mut pending, Duration::from_secs(6))?;
     // (Its message of the day comes again after the welcome, as an INFO line.)
-    let Some(ToClient::Server { protocol, nonce, build, .. }) = ToClient::parse(&first) else {
+    let Some(ToClient::Server { protocol, nonce, build, motd }) = ToClient::parse(&first) else {
         return Err("ce n'est pas un serveur VIctory".to_owned());
     };
     if protocol != PROTOCOL {
@@ -622,6 +655,9 @@ fn run(generation: u64, address: &str, password: &str) -> Result<(), String> {
                 return Ok(());
             }
             s.status = Status::Online;
+            s.title = motd;
+            s.max = max;
+            s.since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
             s.outbox = Some(tx);
             s.stream = stream.try_clone().ok();
             let server = s.server.clone();
